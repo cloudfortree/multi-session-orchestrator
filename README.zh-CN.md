@@ -2,119 +2,64 @@
 
 # multi-session-orchestrator
 
-**让主会话真正扛起多 Agent 交付——不当传话筒，省心控全局，离线算清每一笔用量与浪费。**
+让你的主对话具备更强的监督和调度能力，用更省心的方式操控多 Agent 对话，还能帮你查清用量和浪费。
 
-面向 **Antigravity 对话**、**子代理**与 **Codex 线程**的多会话总控技能（[`SKILL.md`](SKILL.md)，仅 44 行）与零依赖 Node.js 24+ 本地 CLI 工具包。它让一个主会话对端到端交付负责：派发无写集冲突的工作包、及早识别跑偏与空转、以冻结证据把关放行，并直接从本机原生记录离线重建任务级 Token 用量与等效美元开销。
+这是一个面向 Antigravity 对话、子代理与 Codex 线程的多会话总控技能与本地脚本工具包。主入口 [`SKILL.md`](SKILL.md) 只有 44 行（约 5 KB），平时只保留核心调度原则，进入具体阶段后再按需翻阅 [`references/`](references/) 下的细则，同时配合 [`scripts/`](scripts/) 下的零依赖 Node.js 24+ 脚本完成会话状态巡检、动作约束检查、交付文件一致性核对和本地离线用量复盘。
 
-[解决什么痛点](#多会话协作常见失控点与应对方案) · [工作机制](#工作机制) · [本地 CLI 工具包](#本地-cli-工具包) · [生态配合](#生态配合与外部统计软件) · [快速上手与核验](#快速上手与本地核验) · [常用命令工作流](#常用命令工作流) · [目录结构](#目录结构) · [适用范围与边界](#适用范围与能力边界)
+## 为什么做这个工具
 
----
+同时开几个 Agent 会话并行干活时，如果没有明确的调度和验收规矩，主对话或者你自己很容易变成在各个窗口之间来回搬话的传话筒：每个子任务单独看都回报“测试通过”，合到一起跑用户的真实流程却还是出问题；两个会话在不知情时改了同一批文件，或者上一轮超时的任务晚一步跑完，把刚确认过的结果又覆盖掉了；对话变长触发自动压缩后，前面交代过的只读限制和验收前提丢了一半，执行方顺着错的方向连跑好几轮也没人叫停。等到任务结束想复盘花了多少额度时，客户端看板往往还有同步延迟，而且只能看到混在一起的总数，看不出到底是正常开发、反复返工、独立审查还是冷启动吃掉了大头。
 
-## 多会话协作常见失控点与应对方案
+这个仓库的做法是把“拿主意”和“算细账”拆开：需要结合上下文判断的事情，比如怎么拆单、谁改哪块文件、遇到阻碍怎么裁决、交付物算不算真正跑通用户路径，由主对话按规范负责；容易算错或者容易撑爆上下文的事情，比如增量读取长日志、核对重试和预算上限、校验送审与放行之间的文件有没有变动、从本地原始日志里汇总各会话的 Token 消耗，全部交给本地脚本确定性地处理。
 
-并行驱动三到八个 Agent 会话时，真正拖垮交付的往往不是单模型能力，而是交接失真、共享写冲突、压缩失忆和看不见的重试消耗：
+## 工作流是怎么运转的
 
-| 多会话协作常见失控点 | `multi-session-orchestrator` 的解决方式 |
-| --- | --- |
-| **主会话沦为传话筒，单票全绿整体却挂**<br>各子单独立回报“测试通过”，主会话只做原话转发，结果用户真实操作路径依然跑不通。 | **总控扛端到端结果（[`开工`](SKILL.md#开工) · [`结果签收`](references/review.md#结果签收)）**<br>从用户原话与真实失败面出发拆单，明确端到端验证责任人；遇阻默认回总控裁决，最终回到组合后的用户路径验收。 |
-| **并发写冲突与迟到回执覆盖**<br>两个执行方暗中改同一批文件，或上一轮超时任务迟到完成并改写了已验产物。 | **5W2H 边界派单与轮次归属（[`任务派工单`](references/dispatch.md#任务派工单（5w2h）) · [`回调与巡检`](references/supervision.md#回调与巡检)）**<br>派发前锁定互斥写集、回调通道与阻断升级权；按单号、Turn 与版本核对回执归属，旧执行改写交付物时立即撤销放行重验。 |
-| **上下文压缩失忆与中途跑偏**<br>自动压缩或跨会话交接冲掉硬约束，导致执行方误破只读限制或顺着错误假设越走越远。 | **私有台账与恢复首轮回读（[`私有台账`](references/dispatch.md#私有台账) · [`干预与恢复`](references/supervision.md#干预与恢复)）**<br>在私有台账留存生效规则指针、授权边界、写锁与读取游标；压缩、交接、重启或规范变更后首轮回读原文对账。 |
-| **同一报错盲目重试与静默假死**<br>执行方对同一失败连刷五轮无进展，或回调断联后在后台空转无人知晓。 | **确定性准入与单次作业监视（[`检查卡`](references/supervision.md#检查卡) · [`无进展监督`](references/supervision.md#无进展监督)）**<br>`scripts/gate.mjs` 按需校验最小复现收窄（`minimalReproAt`）、同败/无进展停派（`maxSameFailure` / `maxStaleRounds`）、评审返工限额与单次作业快照进展。 |
-| **消耗成糊涂账，全局面板滞后看不到浪费**<br>订阅额度条只看得到总体扣减（且常滞后于活跃日志），算不清返工、冷启动或独立审查各耗了多少。 | **本机原件离线算清用量与浪费（[`成本复盘`](SKILL.md#成本复盘) · [`本地计量`](references/cost.md)）**<br>`scripts/audit-cost.mjs` 离线直读 Antigravity 与 Codex 本地原生记录，拆分研发/审查/协调角色，定位冷启动大输入，并给出标准标价与 API 阶梯双列等效美元。 |
+整个监督流程按任务生命周期分成三个阶段，另外保留了一个独立的历史用量查询入口：
 
----
+在[开工](SKILL.md#开工)阶段，主对话先从用户的原始表述和使用路径里理清验收依据与否决条件，在[私有台账](references/dispatch.md#私有台账)中记下当前生效的规范位置、读写授权与停点，再根据[角色与任务路由](references/dispatch.md#角色与任务路由)决定哪些简单事实顺手只读核实、哪些工作拆成写入范围互不重叠的 [5W2H 派工单](references/dispatch.md#任务派工单（5w2h）)发给执行会话。首轮派单会一并写明回调通道和升级规则，默认要求受派方遇到阻碍先报回主对话统一裁决，只有明确允许人工登录、真机操作或交互评审等场景时才直接向用户提问（见[工作包](references/dispatch.md#工作包)）。
 
-## 工作机制
+进入[运行](SKILL.md#运行)阶段后，主对话围绕实际证据推进关键路径上的阻塞项（见[协调与裁决](references/supervision.md#协调与裁决)）。只要原会话方向没偏、仍在授权范围内持续推进，就尽量让熟悉上下文的原会话跑完，减少频繁换新会话带来的冷启动消耗（见[上下文交接](references/dispatch.md#上下文交接)）；一旦出现无进展空转，则按[最小诊断](references/dispatch.md#最小诊断)收窄变量排查原因。遇到用户补充反例、修改需求，或者发生上下文压缩与重启时，主对话会先冻结受影响的旧结论，并在首轮回读台账与生效规范原文（见[干预与恢复](references/supervision.md#干预与恢复)）。
 
-主规范保持极低常驻开销：[`SKILL.md`](SKILL.md) 全文仅 **44 行**（约 5 KB），随阶段按需展开 [`references/`](references/) 下的专题手册。**授权判断、证据审阅与技术裁决归总控模型；计数核对、一致性哈希与日志投影归本地确定性脚本。**
+到了[放行](SKILL.md#放行)阶段，执行方先停写并交出交付清单，主对话按[证据冻结](references/review.md#证据冻结)封存批次摘要，再根据[缺陷分级与范围判定](references/review.md#缺陷分级与范围判定)处理评审异议，按实际失效范围安排必要的修复与[回归限额](references/review.md#回归与评审限额)，最后回到组合后的真实用户路径逐项核对并完成[结果签收](references/review.md#结果签收)。
 
-```mermaid
-flowchart LR
-    U["用户目标与硬约束"] --> L["多会话总控 (SKILL.md + 私有台账)"]
-    L -->|"5W2H 工作包派发"| W["执行方：Antigravity / 子代理 / Codex 线程"]
-    W -->|"回调、终态回执与交付物"| L
-    L <-->|"check / seal / watch"| G["scripts/gate.mjs"]
-    L <-->|"list / inspect (只读)"| I["scripts/inspect-sessions.mjs"]
-    N[("本机原生日志与 SQLite")] -->|"离线只读"| A["scripts/audit-cost.mjs"]
-    N -->|"增量日志投影"| I
-    A -->|"Token 用量、冷启动与范围摘要"| L
-```
+如果你并不需要发起多会话任务，只是想查某个项目、工作区或历史任务用掉了多少 Token 和等效花费，可以直接走[成本复盘](SKILL.md#成本复盘)调用本地计量脚本，不会唤醒任何历史会话。
 
-1. **开工（[`SKILL.md#开工`](SKILL.md#开工) · [`references/dispatch.md`](references/dispatch.md)）**：从用户原话提炼验收依据与否决条件，建立[私有台账](references/dispatch.md#私有台账)，用真实样本尽早核验共同前提，按[角色与任务路由](references/dispatch.md#角色与任务路由)区分轻量亲查与受派执行，并以 [5W2H 派工单](references/dispatch.md#任务派工单（5w2h）)讲清交付接口与停点。
-2. **运行（[`SKILL.md#运行`](SKILL.md#运行) · [`references/supervision.md`](references/supervision.md)）**：围绕新证据处理回调、疏通关键路径阻塞；遇空转用[最小诊断](references/dispatch.md#最小诊断)区分假设；目标或契约变更时定向冻结失效结论；配合 `inspect-sessions.mjs` 低开销巡检会话状态与未读用户输入。
-3. **放行（[`SKILL.md#放行`](SKILL.md#放行) · [`references/review.md`](references/review.md)）**：用 `gate.mjs seal` [冻结交付批次证据](references/review.md#证据冻结)，按[缺陷分级与范围](references/review.md#缺陷分级与范围判定)裁定异议，按[证据失效范围](references/review.md#回归与评审限额)控制回归与复核轮次，回到真实用户路径完成[结果签收](references/review.md#结果签收)。
-4. **独立成本复盘（[`SKILL.md#成本复盘`](SKILL.md#成本复盘) · [`references/cost.md`](references/cost.md)）**：只查项目、工作区或历史任务的用量与花费时，无需唤醒任何历史会话，直接走 `scripts/audit-cost.mjs` 离线核算。
+## 本地脚本与能力边界
 
----
+`scripts/` 目录下的工具全部只依赖 Node.js 24+ 内置模块（如 `node:sqlite`、`node:zlib`、`node:crypto` 等），不需要 `npm install`，复制或运行脚本也不会注册常驻后台服务、全局 Hook 或定时任务。
 
-## 本地 CLI 工具包
+### `scripts/gate.mjs`（`check` · `seal` · `watch`）
 
-全部脚本基于 **Node.js 24+** 内置 `node:*` 模块（`node:sqlite`、`node:zlib`、`node:crypto`、`node:util`、`node:http`）编写，**零第三方依赖**，无需 `npm install`；复制或运行本工具包**不会注册常驻服务、全局 Hook 或定时任务**。
+用于离线校验编排侧的[检查卡](references/supervision.md#检查卡)声明、封存交付批次摘要和监视单次作业快照。这个脚本只做编排契约核对，不发网络请求、不调用模型、不写磁盘文件，也绝不启动、中断或终止任何外部进程；实际的命令超时和宿主级中断仍由宿主环境或外部执行包装器负责。
 
-### 1. `scripts/gate.mjs` —— 编排契约门禁（`check` · `seal` · `watch`）
+其中 `check` 用来在派单、重试、跑测试、发起评审或签收前校验授权状态、角色分工、回调截止时间，以及按需填写的重试收窄（`minimalReproAt`）、同败/无进展停派（`maxSameFailure` / `maxStaleRounds`）、返工与复核次数上限，或绑定的单步与阶段预算报告（触及[预算响应](references/supervision.md#预算响应)上限时只拦截新增派发，不会打断正在运行的轮次）。`seal` 会把阶段与作业身份、版本号、终态回执、验收文字与范围要求（`criterion`、`scope`、`userVisible`）以及排序后的交付文件名、长度和原始字节一起算出一份 SHA-256 摘要，用来确认评审前和放行前看的是同一批东西；它只校验快照一致性，不能确认执行方是否已经停写或材料来源真伪，也不能替代对原始验收标准和实际交付物的审查。`watch` 则按 `1..60` 秒间隔（默认 `60` 秒）轮询单个运行中作业原子更新的 `action: "monitor"` 快照，直到作业完成、超过无进展时限、到达截止时间或触发预算告警（见[无进展监督](references/supervision.md#无进展监督)）；它只保证单次 `watch` 进程运行期间采样到的各帧没有私自放宽限额或出现累计用量倒退，跨进程恢复与重新核准仍由主对话的[私有台账](references/dispatch.md#私有台账)维护。
 
-离线动作准入核验、交付批次一致性封存与单作业进展监视。**`gate.mjs` 仅核验编排侧声明契约**：不发网络请求、不调模型、不写磁盘文件，也**绝不启动、中断或终止任何外部进程**。
+### `scripts/inspect-sessions.mjs`（`list` · `inspect`）
 
-- **`check`**（`--card CARD.json` 或 `--card -` 从标准输入读取）：对拟执行的 `dispatch`、`retry`、`suite`、`review`、`recheck`、`accept`、`monitor` 检查卡核验授权标记、角色职责、回调与截止时间、按需启用的 `policy` 阈值（`lookup`、`minimalReproAt`、`maxSameFailure`、`maxStaleRounds`、`maxReworkRounds`、`maxReviews`、`maxRechecks`、`stageMultiplier`、`budgetLevels`）以及可选的 `step` / `stage` 预算限额或绑定的 `audit-cost.mjs` 报告。触及预算上限（`freezeDispatch`）时仅封锁新增派发，不会打断在途 Turn。
-- **`seal`**（`--card accept.json`）：对阶段与作业身份、批次、`revision`、`owner`、终态 `receipt`、验收语义（`criterion`、`scope`、`userVisible`）以及排序后的交付文件名、字节长度与文件内容计算 SHA-256 `digest`。
-  - *能力边界*：`seal` 用于校验评审前与放行前快照的一致性，防止交付文件或验收文字静默漂移；它不验证执行方是否已停写、材料来源真伪或审后补填的证据指针，**不能替代对原始验收依据与实际交付物的核验**。
-- **`watch`**（`--card live.json --interval 1..60`，默认 `60`）：按周期读取单个运行中作业原子替换的 `action: "monitor"` 快照，直至收到终态回执、无进展超时（`health.timeoutSeconds`）、`deadline` 到期、快照异常或预算告警。
-  - *能力边界*：`watch` 不生成心跳，也不控制外部进程，仅对**单次 `watch` 进程运行期间**采样到的快照校验限额不放宽与累计高水位不倒退；跨进程状态衔接与限额重核准仍由总控[私有台账](references/dispatch.md#私有台账)负责。
+用于在不把整份长日志塞进主对话上下文的前提下，只读查看 Antigravity 会话状态和增量输入（见[回调与巡检](references/supervision.md#回调与巡检)）。`list` 通过本机回环接口（仅限 `127.0.0.1`、`localhost`、`::1`，绕过代理）查询当前运行中或空闲的会话列表；`inspect` 则结合本机回环运行态（传入 `--offline` 时只读本地磁盘，不访问回环服务）与 `transcript.jsonl` 的行号、字节偏移和边界指纹游标，分页读取新增用户输入、标记 `@[...]` 等结构化引用、提取近期活动与错误信号并对常见密钥字段脱敏，默认把单次标准输出控制在 `16000` UTF-8 字节以内。
 
-### 2. `scripts/inspect-sessions.mjs` —— 只读会话与增量输入投影（`list` · `inspect`）
+### `scripts/audit-cost.mjs` 与 `scripts/prices.json`
 
-在受控输出字节预算内投影 Antigravity 会话运行态与增量日志：
+用于离线读取本机原生记录，核算项目或任务级的 Token 构成与等效美元（详见[本地计量](references/cost.md)）。脚本以只读方式打开本地 SQLite 数据库（`?mode=ro` 与 `PRAGMA query_only=ON`），并在内存中解压 `.jsonl.zst` 归档日志：在 Antigravity 侧联合比对 `transcript.jsonl`、`transcript_full.jsonl`、`conversations/<id>.db` 以及 `conversation_summaries.db` 里的父子与分支关系；在 Codex 侧跨日期扫描 `rollout-*.jsonl[.zst]`、`archived_sessions`、`state_*.sqlite` 派生边及可选的 `--mcp` 桥接轮次日志，去重镜像记录的同时保留上下文压缩（`compactions`）和中断、失败前已经发生的真实消耗（见[关联与查漏](references/cost.md#关联与查漏)）。
 
-- **`list`**（`--running-only`、`--include-archived`、`--limit`、`--max-pages`）：只读访问本机回环 `ConversationService`（严格限制 `127.0.0.1` / `localhost` / `::1`，绕过代理），快速列出活跃或空闲会话。
-- **`inspect`**（`--id <uuid>`、`--since-line`、`--since-byte`、`--since-fingerprint`、`--offline`）：结合本机回环实时 `runState`（加 `--offline` 则纯读本地磁盘，不发起回环 RPC）与 `transcript.jsonl` 行/字节增量游标，分页返回新增 `USER_INPUT`、字节边界指纹校验（识别重写并提示 `cursorReset`）、结构化引用标记（`hasReferences`）、近期关键活动、`errorSignals` 与敏感字段脱敏，默认将标准输出控制在 `16000` UTF-8 字节以内。
+没有现成会话清单时，可以先用 `--list-projects`、`--project` 或 `--workspace` 预览[项目候选](references/cost.md#项目候选)，剔除同名项目或共用工作区下的无关分支后再走[一键出数](references/cost.md#一键出数)。核算复杂任务时，支持通过互斥的 `groups` 清单和 Codex `--turn` 参数把正常开发、独立审查与审查协调分开统计（见[审查独立核算](references/cost.md#审查独立核算)），也可以加上 `--cold-threshold N` 找出单笔大额未缓存输入和零缓存命中的冷启动请求。
 
-### 3. `scripts/audit-cost.mjs` 与 `scripts/prices.json` —— 离线用量与浪费审计
+随附的 `scripts/prices.json` 当前收录了 **109** 个直接定价型号和 **88** 个别名与数字枚举映射，按未缓存输入、缓存读取、缓存写入和含推理输出四列逐笔计算标准标价等效美元（`baseUsd`）与跨档长上下文 API 等效美元（`apiUsd`，见[统一换算](references/cost.md#统一换算)），也支持用 `--model-factor` 和 `--tier-factor` 并列试算用户[指定倍率](references/cost.md#指定倍率)（不会改动标价和预算对账字段）。遇到缺少可靠单价的型号时，脚本会告警并返回退出码 `1`，同时将整账美元总额留空，不会拿名称相近的型号去猜单价（见[查证费率](references/cost.md#查证费率)）。需要留意的是，`baseUsd` 和 `apiUsd` 是按公开参考费率折算出来的标准化消耗尺度，用来横向对比任务体量和排查[效率与范围](references/cost.md#效率与范围)上的浪费，并不是厂商订阅实付账单或现金扣款，因此报告中的 `paymentUsd`、`creditsCharged` 和 `quotaPercent` 始终为 `null`（详见[登录与实付](references/cost.md#登录与实付)）。
 
-严格从本机原生记录（`usageSource = "nativeRecords"`）离线重建逐笔 Token 构成与等效美元：SQLite 数据库均以只读模式打开（`?mode=ro`、`PRAGMA query_only=ON`），归档 `.jsonl.zst` 日志在内存中直接解压。
+## 与外部统计及协作工具配合
 
-- **双端原生源交叉去重（[`关联与查漏`](references/cost.md#关联与查漏)）**：Antigravity 侧联合校验 `transcript.jsonl`、`transcript_full.jsonl`、只读 `conversations/<id>.db` 及 `conversation_summaries.db` 父子/分支关系；Codex 侧跨日期扫描 `rollout-*.jsonl[.zst]`、`archived_sessions`、`state_*.sqlite` 派生边及可选 `--mcp DIR` 桥接轮次记录——跨文件去重的同时完整保留上下文压缩（`compactions`）及中断/失败前已发生的真实消耗。
-- **先列候选再锁清单（[`项目候选`](references/cost.md#项目候选)）**：`--list-projects`、`--project NAME_OR_ID`、`--workspace PATH` 预览候选会话与线程，便于人工或总控剔除同名项目误挂分支后再生成核算清单。
-- **角色独立核算与浪费定位（[`审查独立核算`](references/cost.md#审查独立核算) · [`效率与范围`](references/cost.md#效率与范围)）**：支持互斥 `groups` 分组清单（拆分 `work` 研发、`review` 独立审查、`coordination` 审查协调）、Codex `--turn` 精确筛轮次，以及按需开启 `--cold-threshold N` 逐笔定位大额未缓存输入（`largeUncached`）与零缓存命中的冷启动（`coldStarts`）。
-- **版本化参考价表（[`统一换算`](references/cost.md#统一换算) · [`指定倍率`](references/cost.md#指定倍率)）**：`scripts/prices.json` 当前内置 **109** 个直接定价型号与 **88** 个别名及数字枚举映射，按未缓存输入（`U`）、缓存读（`R`）、缓存写（`W`）、含推理输出（`O`）逐笔计算标准标价等效美元（`baseUsd`）与跨档长上下文 API 等效美元（`apiUsd`）。支持 `--model-factor` 与 `--tier-factor` 并列试算自定义折扣/档位假设（不改动标价与预算绑定字段）；遇到未定价型号如实告警（退出码 `1`）并置空整账总额，绝不套用相似型号猜测单价。
+这套工具和 **Cockpit-Tools**、**ccswitch**、**ccusage** 或宿主自带额度面板等软件的统计配合起来会更顺手：平时看实时配额余量、管理服务商配置和切号用这些日常工具更直观；等需要按具体任务把跨端多会话消耗拆开、单算某次独立审查的开销占比，或者核对哪几轮冷启动和返工最费 Token 时，再用 `audit-cost.mjs` 从本机原始日志拉出明细。
 
-> **算清用量与浪费，而非厂商实付账单**：`baseUsd` 与 `apiUsd` 用于在统一标尺下衡量各任务真实 Token 消耗结构与可避免的浪费，**不代表订阅扣费或实际现金账单**——报告中的 `paymentUsd`、`creditsCharged` 与 `quotaPercent` 始终留空为 `null`（详见[`登录与实付`](references/cost.md#登录与实付)）。
+在数据边界上，`audit-cost.mjs` 默认不读取 Cockpit-Tools。只有在显式传入 `--check-cockpit`（或用 `--cockpit-dir DIR` 指定目录，默认 `~/.cockpit_tools`）时，脚本才会只读检查它的同步元数据和扫描缓存时间戳，用来判断面板上的数字是不是还落后于最新的本地原生记录（见 [Cockpit 同步滞后](references/cost.md#cockpit-同步滞后)）。报告里的 `cockpit.usedForTotals` 始终为 `false`，外部面板缓存不会参与、补齐或覆盖原生记录算出的总计。此外，如果宿主环境里装有 `antigravity-codex-bridge` 或 `cockpit-account-switcher`，[工具入口](SKILL.md#工具入口)也支持配合它们处理外部 Codex 线程控制与配额耗尽轮换；未安装这两个技能时，本仓库的监督规范与全部本地脚本依然可以独立使用。
 
----
+## 安装与本地自检
 
-## 生态配合与外部统计软件
+运行脚本需要 **Node.js 24+**。安装时把 [`SKILL.md`](SKILL.md)、[`references/`](references/) 和 [`scripts/`](scripts/) 保持原有目录结构一并复制到宿主的技能目录即可（例如 `<你的技能目录>/multi-session-orchestrator/`），也可以在终端里直接调用脚本。如果你习惯给日常主力模型、高成本模型并发询问策略或本机临时目录设一套个人默认值，可以按需填写 [`references/local-defaults.md`](references/local-defaults.md#覆盖范围)；它默认只带中立占位符，且当前对话、项目或宿主有明确要求时会直接覆盖该模板。
 
-本技能与 **Cockpit-Tools**、**ccswitch**、**ccusage** 或宿主自带额度看板等软件的日常统计配合更佳：日常用这类工具查看实时配额、管理服务商配置与账号切换；需要深挖某次多会话交付的跨端归属、独立审查开销占比、面板同步差额或冷启动浪费时，再用 `audit-cost.mjs` 从本机原件拉出精确明细。
-
-- **核算数据源严格隔离（[`Cockpit 同步滞后`](references/cost.md#cockpit-同步滞后)）**：`audit-cost.mjs` **默认不读取 Cockpit-Tools**。仅当显式传入 `--check-cockpit`（或 `--cockpit-dir DIR`，默认 `~/.cockpit_tools`）时，脚本才只读抽取同步与扫描缓存时间戳，用于判断外部看板是否滞后于本机最新原生请求（`behind`、`missing`、`noTailGap` 等）。`cockpit.usedForTotals` **始终为 `false`**，面板缓存绝不进入、补齐或覆盖原生总计。
-- **可选协同技能（[`SKILL.md#工具入口`](SKILL.md#工具入口)）**：在完整宿主环境中，工作流可按需配合 `antigravity-codex-bridge`（管理外部 Codex 线程通知、写锁与控制）与 `cockpit-account-switcher`（配额耗尽时的在途排空与账号轮换）。未安装这两个外部技能时，核心监督规范与全部本地 CLI 脚本仍可独立运行。
-
----
-
-## 快速上手与本地核验
-
-### 环境要求
-
-- **Node.js 24+**（依赖内置 `node:sqlite` 与 `node:zlib` Zstandard 解压能力，无需安装任何 npm 包）。
-- 支持加载 Agent Skill 的宿主（如 Antigravity、Codex 等），或直接在终端单独调用 CLI 脚本做离线成本审计与门禁校验。
-
-### 安装方式
-
-1. 将 [`SKILL.md`](SKILL.md)、[`references/`](references/) 与 [`scripts/`](scripts/) 保持原有目录结构一并复制到宿主的技能目录，例如：
-   ```text
-   <你的技能目录>/multi-session-orchestrator/
-   ├── SKILL.md
-   ├── references/
-   └── scripts/
-   ```
-   复制技能目录**不会注册常驻后台服务、全局 Hook 或定时任务**。
-2. *（可选）* 按需填写 [`references/local-defaults.md`](references/local-defaults.md#覆盖范围)，记录本机日常默认模型、高成本模型并发询问偏好及临时目录约定。该文件默认仅含中立占位符，当前对话、项目或宿主中的明确指令均优先于该模板。
-
-### 本地自检
-
-进入 `multi-session-orchestrator` 目录运行。自动化测试会在 `TEMP` / `TMP` 指向的目录创建并自动回收独占临时夹具，巡检测试仅连接本机临时回环测试服务：
+进入仓库根目录即可运行内置自检。测试只会在 `TEMP` / `TMP` 指向的位置生成并自动清理独占的临时夹具，巡检测试也只连接本机临时回环测试端口：
 
 ```powershell
-# 可选：若本机要求临时文件避开特定分区，先在当前终端将 TEMP / TMP 指向可写临时目录
+# 可选：如果本机希望临时测试夹具避开特定分区，可先在当前终端指定可写临时目录
 # $env:TEMP = '<writable-temp-dir>'; $env:TMP = $env:TEMP
 
 node scripts/inspect-sessions.mjs --help
@@ -125,34 +70,32 @@ node tests/inspect-sessions.test.mjs
 node --test tests/audit-cost.test.mjs tests/gate.test.mjs
 ```
 
-如需在不触碰真实项目的前提下演练或评测总控决策质量，可使用 [`tests/supervision-scenarios.md`](tests/supervision-scenarios.md) 中的 7 个多会话典型情境进行桌面推演。
+如果你想在不碰真实项目的情况下演练或对比主对话的调度判断，可以用 [`tests/supervision-scenarios.md`](tests/supervision-scenarios.md) 里的 7 个典型多会话情境做桌面推演。
 
----
+## 常用命令示例
 
-## 常用命令工作流
+下面的会话 ID、路径与时间均为示意占位符。实际使用时，建议把核算清单、检查卡与输出报告放到技能目录之外的私有目录。
 
-以下会话 ID、文件名与时间均为示意占位符。实际使用时，请将核算清单、检查卡与输出报告存放在技能目录之外的私有目录。
-
-### 1. 只读巡检运行中会话与增量用户输入
+### 1. 查看运行中会话与增量用户输入
 
 ```powershell
 # 通过本机回环列出当前非空闲的 Antigravity 对话
 node scripts/inspect-sessions.mjs list --running-only --pretty
 
-# 纯离线从磁盘增量读取指定对话的新增 USER_INPUT 与近期进展（不访问回环 RPC）
+# 纯离线从磁盘增量读取指定对话的新增用户输入与近期活动
 node scripts/inspect-sessions.mjs inspect `
   --id aaaaaaaa-1111-4111-8111-111111111111 `
   --since-line 0 --since-byte 0 --tail 6 --offline --pretty
 ```
 
-### 2. 预览项目候选并审计任务用量、审查开销与冷启动
+### 2. 预览项目候选并核算任务用量、审查开销与冷启动
 
 ```powershell
-# 第一步：列出本机索引项目，或导出指定项目名的候选会话供人工/总控核对归属
+# 先预览本机索引中的项目或导出指定项目名的候选会话，确认归属后再写清单
 node scripts/audit-cost.mjs --list-projects
 node scripts/audit-cost.mjs --project "my-service" --output ../private/candidates.json
 
-# 第二步：按确认后的清单出数，标记 >150k 的未缓存大输入/冷启动，并核对 Cockpit 同步滞后
+# 按确认后的清单核算用量，标记超过 150k 的未缓存输入与冷启动，并顺带检查 Cockpit 同步滞后
 node scripts/audit-cost.mjs `
   --manifest ../private/scope.json `
   --cold-threshold 150000 `
@@ -161,7 +104,7 @@ node scripts/audit-cost.mjs `
   --pretty
 ```
 
-按角色互斥拆账的 `groups` 清单示例（`../private/review-scope.json`，将研发执行、独立审查轮次与审查协调分列且不重复计费）：
+如果需要把同一个多会话任务里的开发、独立审查轮次与审查协调拆开统计且避免重复计入，可以使用 `groups` 清单：
 
 ```json
 {
@@ -190,60 +133,48 @@ node scripts/audit-cost.mjs `
 }
 ```
 
-### 3. 派单准入核验、单次作业监视与交付物证据封存
+### 3. 核验检查卡、监视单个作业快照与封存交付批次
 
 ```powershell
-# 派发前核验检查卡的授权、职责边界、重试计数与可选预算绑定
+# 派发前核验检查卡声明的授权、职责边界、重试历史与可选预算绑定
 node scripts/gate.mjs check --card ../private/job-card.json
 
-# 按 1..60 秒间隔监视单个运行中作业的原子快照进展
+# 按 30 秒间隔监视单个运行中作业的原子快照进展
 node scripts/gate.mjs watch --card ../private/live-card.json --interval 30
 
-# 对已停写交付批次的文件字节与验收语义计算 SHA-256 一致性摘要
+# 对已停写交付批次的文件内容与验收条件计算 SHA-256 一致性摘要
 node scripts/gate.mjs seal --card ../private/accept-card.json
 ```
-
----
 
 ## 目录结构
 
 ```text
 multi-session-orchestrator/
-├── SKILL.md                          # 44 行总控主入口：开工、运行、放行、工具入口与成本复盘
-├── README.md                         # 英文默认首页与 CLI 指南
-├── README.zh-CN.md                   # 简体中文说明与 CLI 指南
+├── SKILL.md                          # 44 行主入口：开工、运行、放行、工具入口与成本复盘
+├── README.md                         # 英文说明（默认首页）
+├── README.zh-CN.md                   # 简体中文说明
 ├── references/
-│   ├── dispatch.md                   # 5W2H 派工单、角色路由、最小诊断、工作包、上下文交接与私有台账
-│   ├── supervision.md                # 协调与裁决、检查卡规范、预算响应、无进展监督、回调巡检与恢复
+│   ├── dispatch.md                   # 5W2H 派工单、角色路由、最小诊断、工作包、交接与私有台账
+│   ├── supervision.md                # 协调裁决、检查卡字段、预算响应、无进展监督、回调巡检与恢复
 │   ├── review.md                     # 缺陷分级与范围判定、回归与评审限额、证据冻结与结果签收
-│   ├── cost.md                       # 项目候选、原生记录关联查漏、统一换算、Cockpit 滞后核查与效率分析
-│   └── local-defaults.md             # 可选本机模型分层、高成本并发偏好与临时目录分流模板
+│   ├── cost.md                       # 项目候选、原生记录关联查漏、统一换算、Cockpit 滞后与效率分析
+│   └── local-defaults.md             # 可选本机模型分层、高成本并发偏好与临时目录模板
 ├── scripts/
-│   ├── gate.mjs                      # 离线编排契约门禁：check / seal / watch
-│   ├── inspect-sessions.mjs          # Antigravity 会话运行态与增量 transcript 只读投影
-│   ├── audit-cost.mjs                # 本机原生记录 Token 用量、等效美元与冷启动离线审计入口
+│   ├── gate.mjs                      # 离线编排契约校验：check / seal / watch
+│   ├── inspect-sessions.mjs          # Antigravity 会话状态与增量 transcript 只读投影
+│   ├── audit-cost.mjs                # 本机原生记录 Token 用量、等效美元与冷启动离线核算入口
 │   ├── prices.json                   # 版本化标准参考价表（109 个直接定价型号，88 个别名与枚举映射）
-│   ├── project-candidates.mjs        # audit-cost.mjs 内部使用的项目与工作区候选索引预览模块
-│   └── read-usage.mjs                # audit-cost.mjs 内部使用的只读 SQLite / JSONL / Zstandard 解析与滞后核查模块
+│   ├── project-candidates.mjs        # audit-cost.mjs 内部调用的项目与工作区候选预览模块
+│   └── read-usage.mjs                # audit-cost.mjs 内部调用的只读 SQLite / JSONL / Zstandard 解析模块
 └── tests/
-    ├── gate.test.mjs                 # gate.mjs 自动化测试（准入、封存、监视与报告对账）
-    ├── audit-cost.test.mjs           # audit-cost.mjs 自动化测试（去重、计价、分组拆账与 Cockpit 滞后核查）
-    ├── inspect-sessions.test.mjs     # inspect-sessions.mjs 回环巡检与增量游标自动化测试
-    └── supervision-scenarios.md      # 7 个多会话总控判断桌面演练情境与评估依据
+    ├── gate.test.mjs                 # gate.mjs 自动化测试
+    ├── audit-cost.test.mjs           # audit-cost.mjs 自动化测试
+    ├── inspect-sessions.test.mjs     # inspect-sessions.mjs 回环与增量游标自动化测试
+    └── supervision-scenarios.md      # 7 个多会话调度判断桌面推演情境与评估依据
 ```
 
----
+## 适用范围与许可说明
 
-## 适用范围与能力边界
-
-- **何时启用 vs. 何时跳过**：适用于跨会话派单、回调监督、异常止损、无人/半无人值守、证据门禁验收，以及项目或工作区离线查用量、查花费与浪费复盘。普通单会话任务、孤立单次代码审查、单独桥接调用、单纯账号切换或基础会话增删改查无需启用本技能。
-- **编排契约门禁 vs. 进程实际控制**：`gate.mjs` 离线评估 JSON 声明与绑定报告；实际的命令超时、Turn 中断与宿主级硬停须由具备真实执行控制权的宿主或外部包装器落实。
-- **一致性摘要 vs. 原件实质审查**：`gate.mjs seal` 校验送审与放行之间交付文件字节及验收语义的一致性，识别静默漂移；执行方是否已停写、产物真实来源及用户路径实际效果仍须查验原件与实跑证据。
-- **单进程快照监视 vs. 跨进程台账**：`gate.mjs watch` 仅保证单次进程运行期间各采样帧限额不放宽、高水位不倒退；跨进程恢复与限额重核准由总控[私有台账](references/dispatch.md#私有台账)承接。
-- **等效美元口径 vs. 真实扣费账单**：`audit-cost.mjs` 基于本机原生记录输出标准标价与 API 阶梯等效美元，专用于跨任务归因与浪费诊断，不代表订阅实付账单、现金扣款或套餐剩余百分比。
-
----
-
-## 许可说明
+这套技能主要面向需要跨多个会话派单、跟进回调、处理卡死或跑偏、把关组合交付质量，以及离线复盘项目或工作区 Token 用量与浪费的场景。平时单开一个会话就能顺畅完成的常规开发、单独跑一次代码审查、单次桥接调用、单纯切号或者基础的会话增删改查，直接按常规方式处理即可，不需要套用这套流程。
 
 本仓库当前未附带 `LICENSE` 文件。
