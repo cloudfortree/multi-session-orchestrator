@@ -12,8 +12,8 @@ description: >-
 
 1. 从用户原话和使用路径明确验收依据与否决条件。在[私有台账](references/dispatch.md#私有台账)留存规则、项目文档锚点、授权和停点。
 2. 复用有效证据，用真实样本尽早验证共同前提。跨单交付指定端到端验证负责人。
-3. 按[职责](references/dispatch.md#角色与任务路由)选择亲查、接续或派工。独立项可并行，冲突写入互斥。用 [5W2H](references/dispatch.md#任务派工单（5w2h）)讲清结果与交接条件，区分硬约束、当前策略和技术选择。
-4. 对等会话和多轮受派方[首单](references/dispatch.md#工作包)写明总控 ID、回调通道和升级约定。遇阻默认报总控，提问权由总控或项目规则决定。落实[长任务唤醒](references/supervision.md#无进展监督)和已有[预算约定](references/supervision.md#预算响应)。总控核原账，执行模型不自算 Token 或费用。
+3. 按[职责](references/dispatch.md#角色与任务路由)选择亲查、接续或派工。独立项可并行，冲突写入互斥。[5W2H](references/dispatch.md#任务派工单（5w2h）) 仅供总控内部核对拆单和记录派单，不原样转发；下发的[工作包](references/dispatch.md#工作包)按执行需要组织，区分硬约束、当前策略和技术选择。
+4. 对等会话或多轮受派方的首单写明总控接收 ID、[回调通道和升级约定](references/supervision.md#回调与巡检)。遇阻默认报总控，提问权由总控或项目规则决定。落实[长任务唤醒](references/supervision.md#无进展监督)和已有[预算约定](references/supervision.md#预算响应)。总控核原账，执行模型不自算 Token 或费用。
 
 ## 运行
 
