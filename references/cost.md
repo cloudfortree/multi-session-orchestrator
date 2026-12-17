@@ -45,6 +45,8 @@ node scripts/audit-cost.mjs --ag "$parent,$peer" --codex "$thread" --from 2026-0
 
 退出 0 只证明选定范围计算完成。1 表示存在缺项或冲突，查看 `warnings`、`unpriced`、`unknownSplit`、来源与时间边界。2 表示参数、清单、价表或文件操作错误。缺价时总额为空，`pricedBaseUsd / pricedApiUsd` 仅为已定价小计。门禁只接受完整、成功且已绑定的标价报告。
 
+输出 `$` 金额时，反引号与代码块内写裸 `$`（如 `$100`），不加反斜杠；若直接写在正文（含表格、引用与加粗）且当前宿主启用单 `$` 行内数学公式，再按宿主规则处理（如转义为 `\$`），二者不混用。
+
 ## 审查独立核算
 
 分清用户是在问“做过的审查花了多少”“请再做一次审查”还是“订阅实际扣了多少”。第一种只读已经发生的计量。第二种先给新增工作立单，第三种需要能归属本次任务的扣账证据。不得为查数重发原工单、唤醒线程、触发切号或补跑测试。
@@ -142,7 +144,7 @@ node scripts/audit-cost.mjs --manifest scope.json --model-factor gpt-6.3-astra=1
 | 套餐内额度 | [订阅说明](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex) 明列 GPT-6.1 Sol 套餐内免加价，购买的 Credits 和 API 等按各自价目。Plus、Business 等实际扣额只用对应套餐证据，Enterprise 说明与本地面板均不足以推出逐笔扣额公式。免倍率仍消耗额度，压缩产生 Token，是否计入套餐需单独凭证 |
 | 自带 API Key 或假设按 API 购买 | 按 [API 价格](https://developers.openai.com/api/docs/pricing) 和 [Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)、[Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol)、[上一版 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol) 对应价表逐请求计算。按价表中各型号实际 `above / long` 取值。旧型号的阶梯等效也按请求比较，不能还原整段会话的计费策略 |
 
-仅调大窗口上限不会改变相同请求的计算。实际携带更多历史、缓存失效和更多轮次会增加消耗。窗口、压缩阈值、上下文占用、内部预算估计和单次计费输入是不同量。假设单笔 300,000 输入含 280,000 缓存读，另有 1,000 输出，无缓存写。按 8/0.40/40 平价为 $0.312，跨档 API 为 $0.604。
+仅调大窗口上限不会改变相同请求的计算。实际携带更多历史、缓存失效和更多轮次会增加消耗。窗口、压缩阈值、上下文占用、内部预算估计和单次计费输入是不同量。假设单笔 300,000 输入含 280,000 缓存读，另有 1,000 输出，无缓存写。按 8/0.40/40 平价为 `$0.312`，跨档 API 为 `$0.604`。
 
 配额证据优先查原生 `event_msg` 的 `payload.type=token_count` 和 `payload.rate_limits` 下的 `plan_type,primary,secondary,credits,rate_limit_reached_type`。本地采样的 `short_remaining,weekly_remaining` 仅辅助定位。同账号、工作空间、模型、速度、推理档、周期且没有并发干扰才比较前后读数。换号、重置、其他任务和四舍五入会影响百分比。按[公开 Credits 费率](https://learn.chatgpt.com/docs/pricing)折算需注明版本和适用条件，不能从美元反推。不要导出身份、凭据或完整输入。
 
