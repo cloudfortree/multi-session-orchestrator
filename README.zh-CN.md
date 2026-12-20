@@ -4,7 +4,7 @@
 
 让你的主对话具备更强的监督和调度能力，用更省心的方式操控多 Agent 对话，还能帮你查清用量和浪费。
 
-这是一个面向 Antigravity 对话、子代理与 Codex 线程的多会话总控技能与本地脚本工具包。主入口 [`SKILL.md`](SKILL.md) 只有 44 行（约 5.5 KB），平时只保留核心调度原则，进入具体阶段后再按需翻阅 [`references/`](references/) 下的细则，同时配合 [`scripts/`](scripts/) 下的零依赖 Node.js 24+ 脚本完成会话状态巡检、动作约束检查、交付文件一致性核对和本地离线用量复盘。
+这是一个面向 Antigravity 对话、子代理与 Codex 线程的多会话总控技能与本地脚本工具包。主入口 [`SKILL.md`](SKILL.md) 只有 44 行（约 6 KB），平时只保留核心调度原则，进入具体阶段后再按需翻阅 [`references/`](references/) 下的细则，同时配合 [`scripts/`](scripts/) 下的零依赖 Node.js 24+ 脚本完成会话状态巡检、动作约束检查、交付文件一致性核对和本地离线用量复盘。
 
 ## 为什么做这个工具
 
@@ -44,7 +44,7 @@
 
 没有现成会话清单时，可以先用 `--list-projects`、`--project` 或 `--workspace` 预览[项目候选](references/cost.md#项目候选)，剔除同名项目或共用工作区下的无关分支后再走[一键出数](references/cost.md#一键出数)。核算复杂任务时，支持通过互斥的 `groups` 清单和 Codex `--turn` 参数把正常开发、独立审查与审查协调分开统计（见[审查独立核算](references/cost.md#审查独立核算)），也可以加上 `--cold-threshold N` 找出单笔大额未缓存输入和零缓存命中的冷启动请求。
 
-随附的 `scripts/prices.json` 当前收录了 **109** 个直接定价型号和 **88** 个别名与数字枚举映射，按未缓存输入、缓存读取、缓存写入和含推理输出四列逐笔计算标准标价等效美元（`baseUsd`）与跨档长上下文 API 等效美元（`apiUsd`，见[统一换算](references/cost.md#统一换算)），也支持用 `--model-factor` 和 `--tier-factor` 并列试算用户[指定倍率](references/cost.md#指定倍率)（不会改动标价和预算对账字段）。遇到缺少可靠单价的型号时，脚本会告警并返回退出码 `1`，同时将整账美元总额留空，不会拿名称相近的型号去猜单价（见[查证费率](references/cost.md#查证费率)）。需要留意的是，`baseUsd` 和 `apiUsd` 是按公开参考费率折算出来的标准化消耗尺度，用来横向对比任务体量和排查[效率与范围](references/cost.md#效率与范围)上的浪费，并不是厂商订阅实付账单或现金扣款，因此报告中的 `paymentUsd`、`creditsCharged` 和 `quotaPercent` 始终为 `null`（详见[登录与实付](references/cost.md#登录与实付)）。
+随附的 `scripts/prices.json` 当前收录了 **110** 个直接定价型号和 **104** 个别名与数字枚举映射，按未缓存输入、缓存读取、缓存写入和含推理输出四列逐笔计算标准标价等效美元（`baseUsd`）与跨档长上下文 API 等效美元（`apiUsd`，见[统一换算](references/cost.md#统一换算)），也支持用 `--model-factor` 和 `--tier-factor` 并列试算用户[指定倍率](references/cost.md#指定倍率)（不会改动标价和预算对账字段）。遇到缺少可靠单价的型号时，脚本会告警并返回退出码 `1`，同时将整账美元总额留空，不会拿名称相近的型号去猜单价（见[查证费率](references/cost.md#查证费率)，提供免费公开 JSON API 与官方 Markdown 双轨查价及 `--prices` 重跑流程）。需要留意的是，`baseUsd` 和 `apiUsd` 是按公开参考费率折算出来的标准化消耗尺度，用来横向对比任务体量和排查[效率与范围](references/cost.md#效率与范围)上的浪费，并不是厂商订阅实付账单或现金扣款，因此报告中的 `paymentUsd`、`creditsCharged` 和 `quotaPercent` 始终为 `null`（详见[登录与实付](references/cost.md#登录与实付)）。
 
 ## 与外部统计及协作工具配合
 
@@ -164,7 +164,7 @@ multi-session-orchestrator/
 │   ├── gate.mjs                      # 离线编排契约校验：check / seal / watch
 │   ├── inspect-sessions.mjs          # Antigravity 会话状态与增量 transcript 只读投影
 │   ├── audit-cost.mjs                # 本机原生记录 Token 用量、等效美元与冷启动离线核算入口
-│   ├── prices.json                   # 版本化标准参考价表（109 个直接定价型号，88 个别名与枚举映射）
+│   ├── prices.json                   # 版本化标准参考价表（110 个直接定价型号，104 个别名与枚举映射）
 │   ├── project-candidates.mjs        # audit-cost.mjs 内部调用的项目与工作区候选预览模块
 │   └── read-usage.mjs                # audit-cost.mjs 内部调用的只读 SQLite / JSONL / Zstandard 解析模块
 └── tests/

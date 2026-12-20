@@ -41,4 +41,4 @@ description: >-
 
 ## 成本复盘
 
-只用本地 `scripts/audit-cost.mjs`。仅知项目或工作区时先[列候选](references/cost.md#项目候选)，范围已核准则[直接出数](references/cost.md#一键出数)。按需查[审查独立核算](references/cost.md#审查独立核算)、[关联与查漏](references/cost.md#关联与查漏)、[面板滞后](references/cost.md#cockpit-同步滞后)。区分[标价](references/cost.md#统一换算)、[用户指定倍率](references/cost.md#指定倍率)与[实付](references/cost.md#登录与实付)。缺价时[查证费率](references/cost.md#查证费率)，评估浪费时核[效率与范围](references/cost.md#效率与范围)。
+只用本地 `scripts/audit-cost.mjs` 计量，勿另写日志解析或算价脚本；分段、冷启动与补价重算均沿用脚本参数。仅知项目或工作区时先[列候选](references/cost.md#项目候选)，范围已核准则[直接出数](references/cost.md#一键出数)。按需查[审查独立核算](references/cost.md#审查独立核算)、[关联与查漏](references/cost.md#关联与查漏)、[面板滞后](references/cost.md#cockpit-同步滞后)。区分[标价](references/cost.md#统一换算)、[用户指定倍率](references/cost.md#指定倍率)与[实付](references/cost.md#登录与实付)。缺价时按免费 API 与官方 `.md` 双轨[查证费率](references/cost.md#查证费率)，仅将已核单价经 `--prices` 重跑，评估浪费时核[效率与范围](references/cost.md#效率与范围)。输出 `$` 金额时，反引号与代码块内写裸 `$`（如 `$4`，勿写 `\$4`）；正文若宿主启用单 `$` 行内数学公式，再按宿主规则处理，二者不混用。

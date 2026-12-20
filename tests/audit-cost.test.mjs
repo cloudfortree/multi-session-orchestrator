@@ -376,11 +376,27 @@ test('official list rates, metered zero-output retries, enum identities, histori
   const examples=[[1400,'claude-opus-5-5-low'],[1402,'claude-opus-5-5-high'],[1417,'gemini-4-argon-high'],
     [1419,'gemini-4-argon-low'],[1427,'gemini-4-carbon-high'],[1527,'gemini-4-hydrogen-low'],
     [1528,'gemini-4-hydrogen-xhigh'],[1530,'gemini-4-hydrogen-tiered-high'],[1531,'gemini-4-hydrogen-tiered-xhigh'],
-    [1534,'gemini-4-neon-low'],[1535,'gemini-4-neon-xhigh'],[1667,'gemini-pro-orchestrator'],[1669,'gemini-flash-worker-agy']];
+    [1534,'gemini-4-neon-low'],[1535,'gemini-4-neon-xhigh'],[1562,'gemini-helium-tiered-xhigh'],
+    [1667,'gemini-pro-orchestrator'],[1669,'gemini-flash-worker-agy']];
   for(const [id,alias] of examples)assert.equal(tariffs.aliases[id],tariffs.aliases[alias]||alias);
+  for(const [alias,target] of [['claude-opus-5-5-max','claude-opus-5-5'],['claude-sonnet-5-5-max','claude-sonnet-5-5']])
+    assert.equal(tariffs.aliases[alias],target);
   ag(67,[{...msg(1,1),model:'claude-opus-5-5-high',output_tokens:0,thinking_tokens:0},
     {...msg(1,2),model:'1402',output_tokens:0,thinking_tokens:0}]);
   assert.equal(run(['--ag',uid(67)]).totals.baseUsd,2*(11*4+21*.2+3*5)/1e6);
+  // gemini-helium GA 2026-12-18: pre-GA unpriced, pre-2027-01-12 allows write=0 and blocks non-zero write, 2027-01-12+ charges 1.875/1M write.
+  ag(201,[{...msg(1,1),created_at:'2026-12-17T23:59:59Z',cache_write_tokens:0,model:'gemini-helium-tiered-xhigh'}]);
+  assert.equal(run(['--ag',uid(201)],1).totals.unpriced,1);
+  ag(202,[{...msg(1,1),created_at:'2026-12-18T00:00:00Z',cache_write_tokens:0,model:'gemini-helium-tiered-xhigh'},
+    {...msg(2,2),created_at:'2026-12-18T00:00:01Z',cache_write_tokens:0,model:'1562'}]);
+  assert.equal(run(['--ag',uid(202)]).totals.baseUsd,2*(11*1.5+21*.075+8*7.5)/1e6);
+  ag(203,[{...msg(1,1),created_at:'2027-01-11T23:59:59Z',cache_write_tokens:3,model:'gemini-helium-xhigh'}]);
+  assert.equal(run(['--ag',uid(203)],1).totals.unpriced,1);
+  ag(204,[{...msg(1,1),created_at:'2027-01-12T00:00:00Z',cache_write_tokens:3,model:'gemini-helium-xhigh'},
+    {...msg(2,2),created_at:'2027-01-12T00:00:01Z',model:'claude-sonnet-5-5-max'},
+    {...msg(3,3),created_at:'2027-01-12T00:00:02Z',model:'claude-opus-5-5-max'}]);
+  assert.equal(run(['--ag',uid(204)]).totals.baseUsd,
+    ((11*1.5+21*.075+3*1.875+8*7.5)+(11*2+21*.1+3*2.5+8*10)+(11*4+21*.2+3*5+8*20))/1e6);
   const priced=(id,model,input,n,ts)=>{const a=rec(id,usage(input),n);a.payload.model=model;if(ts)a.timestamp=ts;return a;};
   roll(68,[priced('astra','gpt-6.2-astra',272001,1),priced('haiku','claude-haiku-5-5',100001,2),
     priced('pro','gemini-2.5-pro',200000,3),priced('pre','gpt-5.6-luna',20,4),
