@@ -4,7 +4,7 @@
 
 让你的主对话具备更强的监督和调度能力，用更省心的方式操控多 Agent 对话，还能帮你查清用量和浪费。
 
-这是一个面向 Antigravity 对话、子代理与 Codex 线程的多会话总控技能与本地脚本工具包。主入口 [`SKILL.md`](SKILL.md) 只有 44 行（约 6 KB），平时只保留核心调度原则，进入具体阶段后再按需翻阅 [`references/`](references/) 下的细则，同时配合 [`scripts/`](scripts/) 下的零依赖 Node.js 24+ 脚本完成会话状态巡检、动作约束检查、交付文件一致性核对和本地离线用量复盘。
+这是一个面向 Antigravity 对话、子代理与 Codex 线程的多会话总控技能与本地脚本工具包。主入口 [`SKILL.md`](SKILL.md) 只有 45 行（约 6.5 KB），平时只保留核心调度原则与压缩后首轮恢复门禁，进入具体阶段后再按需翻阅 [`references/`](references/) 下的细则，同时配合 [`scripts/`](scripts/) 下的零依赖 Node.js 24+ 脚本完成会话状态巡检、动作约束检查、交付文件一致性核对和本地离线用量复盘。
 
 ## 为什么做这个工具
 
@@ -16,9 +16,9 @@
 
 整个监督流程按任务生命周期分成三个阶段，另外保留了一个独立的历史用量查询入口：
 
-在[开工](SKILL.md#开工)阶段，主对话先从用户的原始表述和使用路径里理清验收依据与否决条件，在[私有台账](references/dispatch.md#私有台账)中记下当前生效的规范位置、读写授权与停点，再根据[角色与任务路由](references/dispatch.md#角色与任务路由)决定哪些简单事实顺手只读核实、哪些工作拆给执行会话。主对话只在内部用 [5W2H](references/dispatch.md#任务派工单（5w2h）) 核对拆单并留档，不原样转发给子对话，发给执行会话的则是写入范围互不重叠、按执行需要整理的[工作包](references/dispatch.md#工作包)。工作包会忠于用户原话并分清补充背景与原始要求，遇相近概念或载体取舍可参考[常见消歧](references/disambiguation.md)。首轮工作包会一并写明回调通道和升级规则，默认要求受派方遇到阻碍先报回主对话统一裁决，只有明确允许或要求人工登录、真机操作或交互评审等场景时才直接向用户提问。
+在[开工](SKILL.md#开工)阶段，主对话先从用户的原始表述和使用路径里理清验收依据与否决条件，在[私有台账](references/dispatch.md#私有台账)中记下当前生效的规范位置、读写授权与停点，再结合[执行路径选择](references/context.md#执行路径选择)、[复用与新开的成本权衡](references/context.md#复用与新开的成本权衡)与[角色与任务路由](references/dispatch.md#角色与任务路由)在主对话直接处理、活跃会话追加、空闲会话接续、新开单会话或拆分多会话之间作取舍，并在拆分前核清共享资源与合流总成本。主对话只在内部用 [5W2H](references/dispatch.md#任务派工单（5w2h）) 核对拆单并留档，不原样转发给子对话，发给执行会话的则是写入范围互不重叠、按执行需要整理的[工作包](references/dispatch.md#工作包)。工作包会忠于用户原话并分清补充背景与原始要求，遇相近概念或载体取舍可参考[常见消歧](references/disambiguation.md)。首轮工作包会一并写明回调通道和升级规则，默认要求受派方遇到阻碍先报回主对话统一裁决，只有明确允许或要求人工登录、真机操作或交互评审等场景时才直接向用户提问。
 
-进入[运行](SKILL.md#运行)阶段后，主对话围绕实际证据推进关键路径上的阻塞项（见[协调与裁决](references/supervision.md#协调与裁决)）。只要原会话方向没偏、仍在授权范围内持续推进，就尽量让熟悉上下文的原会话跑完，减少频繁换新会话带来的冷启动消耗（见[上下文交接](references/dispatch.md#上下文交接)）；一旦出现无进展空转，则按[最小诊断](references/dispatch.md#最小诊断)收窄变量排查原因。遇到用户补充反例、修改需求，或者发生上下文压缩与重启时，主对话会先冻结受影响的旧结论，并在首轮回读台账与生效规范原文；受派方则按记录回读工作包原文与最新裁决（见[干预与恢复](references/supervision.md#干预与恢复)与[回调与巡检](references/supervision.md#回调与巡检)）。
+进入[运行](SKILL.md#运行)阶段后，主对话只保留决策依据与原件定位、在数据所在处筛选大结果（见[主对话上下文管理](references/context.md#主对话上下文管理)与[缓存与工具调用损耗](references/context.md#缓存与工具调用损耗)），围绕实际证据推进关键路径上的阻塞项（见[协调与裁决](references/supervision.md#协调与裁决)）。只要原会话方向没偏、仍有价值且在授权范围内持续推进，就尽量让熟悉上下文的原会话跑完，减少不必要的冷启动消耗（见[上下文交接](references/dispatch.md#上下文交接)）；一旦出现无进展空转，则按[最小诊断](references/dispatch.md#最小诊断)收窄变量排查原因。遇到用户补充反例、修改需求，或者发生上下文压缩与重启时，主对话会先冻结受影响的旧结论，并在交接、压缩或长等待前更新检查点（见[压缩准备与恢复](references/context.md#压缩准备与恢复)），恢复首轮先回读 `SKILL.md`、台账、项目规则、有效用户原话、验收依据与本阶段适用参考页并核对在途产物，再继续动作；受派方则按记录回读工作包原文与最新裁决（见[干预与恢复](references/supervision.md#干预与恢复)与[回调与巡检](references/supervision.md#回调与巡检)）。
 
 到了[放行](SKILL.md#放行)阶段，执行方先停写并交出交付清单，主对话按[证据冻结](references/review.md#证据冻结)封存批次摘要，再根据[缺陷分级与范围判定](references/review.md#缺陷分级与范围判定)处理评审异议，按实际失效范围安排必要的修复与[回归限额](references/review.md#回归与评审限额)，最后回到组合后的真实用户路径逐项核对并完成[结果签收](references/review.md#结果签收)。
 
@@ -70,7 +70,7 @@ node tests/inspect-sessions.test.mjs
 node --test tests/audit-cost.test.mjs tests/gate.test.mjs
 ```
 
-如果你想在不碰真实项目的情况下演练或对比主对话的调度判断，可以用 [`tests/supervision-scenarios.md`](tests/supervision-scenarios.md) 里的 7 个典型多会话情境做桌面推演。
+如果你想在不碰真实项目的情况下演练或对比主对话的调度判断，可以用 [`tests/supervision-scenarios.md`](tests/supervision-scenarios.md) 里的 8 个典型多会话情境做桌面推演。
 
 ## 常用命令示例
 
@@ -150,10 +150,11 @@ node scripts/gate.mjs seal --card ../private/accept-card.json
 
 ```text
 multi-session-orchestrator/
-├── SKILL.md                          # 44 行主入口：开工、运行、放行、工具入口与成本复盘
+├── SKILL.md                          # 45 行主入口：首轮恢复门禁、开工、运行、放行、工具入口与成本复盘
 ├── README.md                         # 英文说明（默认首页）
 ├── README.zh-CN.md                   # 简体中文说明
 ├── references/
+│   ├── context.md                    # 五类执行路径、主对话上下文管理、复用/新开/拆分成本权衡、缓存与工具损耗、压缩准备
 │   ├── dispatch.md                   # 内部 5W2H 核对与派单记录、角色路由、最小诊断、执行工作包、交接与私有台账
 │   ├── disambiguation.md             # 跨阶段常见消歧参考速查表（载体、状态、验收与计量口径）
 │   ├── supervision.md                # 协调裁决、检查卡字段、预算响应、无进展监督、回调巡检与恢复
@@ -171,7 +172,7 @@ multi-session-orchestrator/
     ├── gate.test.mjs                 # gate.mjs 自动化测试
     ├── audit-cost.test.mjs           # audit-cost.mjs 自动化测试
     ├── inspect-sessions.test.mjs     # inspect-sessions.mjs 回环与增量游标自动化测试
-    └── supervision-scenarios.md      # 7 个多会话调度判断桌面推演情境与评估依据
+    └── supervision-scenarios.md      # 8 个多会话调度判断桌面推演情境与评估依据
 ```
 
 ## 适用范围与许可说明

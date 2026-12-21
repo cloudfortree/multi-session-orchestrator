@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Give your primary conversation stronger supervision and scheduling capabilities, so you can run multi-agent sessions with less hands-on effort and check real token usage and waste from local logs.
 
-This repository packages a 44-line Agent Skill ([`SKILL.md`](SKILL.md)), on-demand reference notes, and zero-dependency Node.js 24+ scripts for coordinating Antigravity conversations, subagents, and Codex threads. Rather than loading a long rulebook into every prompt, `SKILL.md` (~6 KB) keeps only the core coordination loop in context, pulls in specific sections from [`references/`](references/) as a task progresses, and leaves session status projection, rule checks, file consistency hashing, and offline usage accounting to local scripts under [`scripts/`](scripts/).
+This repository packages a 45-line Agent Skill ([`SKILL.md`](SKILL.md)), on-demand reference notes, and zero-dependency Node.js 24+ scripts for coordinating Antigravity conversations, subagents, and Codex threads. Rather than loading a long rulebook into every prompt, `SKILL.md` (~6.5 KB) keeps only the core coordination loop and first-turn compaction recovery gate in context, pulls in specific sections from [`references/`](references/) as a task progresses, and leaves session status projection, rule checks, file consistency hashing, and offline usage accounting to local scripts under [`scripts/`](scripts/).
 
 ## Why This Exists
 
@@ -16,9 +16,9 @@ The approach here is to separate contextual judgment from mechanical bookkeeping
 
 Supervision follows three stages across a task's lifecycle, plus a standalone entry point when you only want to audit historical usage:
 
-During kickoff ([`SKILL.md#开工`](SKILL.md#开工)), the primary conversation extracts concrete acceptance criteria and veto conditions from the user's request, records active rule pointers, permissions, and stop conditions in a [private ledger](references/dispatch.md#私有台账), and decides which quick facts to verify directly in read-only mode versus which tasks to delegate to worker sessions (see [role and task routing](references/dispatch.md#角色与任务路由)). The primary conversation uses an [internal 5W2H checklist and dispatch record](references/dispatch.md#任务派工单（5w2h）) only to verify and log splits internally, and sends workers task-specific [work packages](references/dispatch.md#工作包) with non-overlapping write sets instead of forwarding the 5W2H table verbatim. Work packages keep user wording intact and separate supplied context from user requirements, with a compact [disambiguation reference](references/disambiguation.md) covering frequently confused carriers, states, and metrics. Initial work packages also set the callback channel and escalation rule so workers report blockers back to the primary conversation by default instead of interrupting the user directly, except where manual login, device action, or interactive review is explicitly authorized or required.
+During kickoff ([`SKILL.md#开工`](SKILL.md#开工)), the primary conversation extracts concrete acceptance criteria and veto conditions from the user's request, records active rule pointers, permissions, and stop conditions in a [private ledger](references/dispatch.md#私有台账), and chooses among five execution paths—direct handling within role boundaries, appending to an active session, resuming an idle session, opening a fresh specialist session, or splitting across specialist sessions after accounting for shared resources and integration overhead (see [execution path selection](references/context.md#执行路径选择), [cost trade-offs](references/context.md#复用与新开的成本权衡), and [role and task routing](references/dispatch.md#角色与任务路由)). The primary conversation uses an [internal 5W2H checklist and dispatch record](references/dispatch.md#任务派工单（5w2h）) only to verify and log splits internally, and sends workers task-specific [work packages](references/dispatch.md#工作包) with non-overlapping write sets instead of forwarding the 5W2H table verbatim. Work packages keep user wording intact and separate supplied context from user requirements, with a compact [disambiguation reference](references/disambiguation.md) covering frequently confused carriers, states, and metrics. Initial work packages also set the callback channel and escalation rule so workers report blockers back to the primary conversation by default instead of interrupting the user directly, except where manual login, device action, or interactive review is explicitly authorized or required.
 
-During execution ([`SKILL.md#运行`](SKILL.md#运行)), the primary conversation acts on incoming evidence and clears critical-path blockers (see [coordination and rulings](references/supervision.md#协调与裁决)). As long as an active session is moving in the right direction within its scope, letting it finish avoids unnecessary cold-start overhead from spinning up replacement sessions (see [context handoffs](references/dispatch.md#上下文交接)); when a session stalls without new evidence, [minimal diagnosis](references/dispatch.md#最小诊断) narrows the variables before retrying. If the user changes requirements, provides a counterexample, or a session resumes after context compaction or restart, affected downstream conclusions are frozen, the primary conversation re-reads its ledger and active source specs on the first turn back, and workers re-read the original work package and any newer rulings (see [intervention and recovery](references/supervision.md#干预与恢复) and [callbacks and inspection](references/supervision.md#回调与巡检)).
+During execution ([`SKILL.md#运行`](SKILL.md#运行)), the primary conversation keeps only decision-level context and pointers in view while filtering large outputs at source (see [primary context management](references/context.md#主对话上下文管理) and [cache and tool overhead](references/context.md#缓存与工具调用损耗)), acts on incoming evidence, and clears critical-path blockers (see [coordination and rulings](references/supervision.md#协调与裁决)). As long as an active session is moving in the right direction with ongoing value within its scope, letting it finish avoids unnecessary cold-start overhead (see [context handoffs](references/dispatch.md#上下文交接)); when a session stalls without new evidence, [minimal diagnosis](references/dispatch.md#最小诊断) narrows the variables before retrying. If the user changes requirements, provides a counterexample, or a session resumes after context compaction or restart, affected downstream conclusions are frozen, checkpoints are refreshed before handoffs or long waits (see [compaction prep and recovery](references/context.md#压缩准备与恢复)), the primary conversation re-reads `SKILL.md`, its ledger, active rules, user wording, acceptance criteria, and applicable stage references on the first turn back before taking any new action, and workers re-read the original work package and any newer rulings (see [intervention and recovery](references/supervision.md#干预与恢复) and [callbacks and inspection](references/supervision.md#回调与巡检)).
 
 During sign-off ([`SKILL.md#放行`](SKILL.md#放行)), workers stop writing and hand over a file manifest so the batch can be sealed under [evidence freezing](references/review.md#证据冻结). Review findings are triaged by [severity and stage scope](references/review.md#缺陷分级与范围判定), fixes and re-runs are bounded by what actually became invalidated under [regression and review quotas](references/review.md#回归与评审限额), and final release is checked against the integrated user path under [result sign-off](references/review.md#结果签收).
 
@@ -72,7 +72,7 @@ node tests/inspect-sessions.test.mjs
 node --test tests/audit-cost.test.mjs tests/gate.test.mjs
 ```
 
-To test or compare orchestration decisions without touching live projects, use the 7 multi-agent tabletop scenarios in [`tests/supervision-scenarios.md`](tests/supervision-scenarios.md).
+To test or compare orchestration decisions without touching live projects, use the 8 multi-agent tabletop scenarios in [`tests/supervision-scenarios.md`](tests/supervision-scenarios.md).
 
 ## Common Commands
 
@@ -152,10 +152,11 @@ node scripts/gate.mjs seal --card ../private/accept-card.json
 
 ```text
 multi-session-orchestrator/
-├── SKILL.md                          # 44-line entry skill: kickoff, execution, sign-off, tools, and cost review
+├── SKILL.md                          # 45-line entry skill: recovery gate, kickoff, execution, sign-off, tools, and cost review
 ├── README.md                         # English documentation (default landing page)
 ├── README.zh-CN.md                   # Simplified Chinese documentation
 ├── references/
+│   ├── context.md                    # Five-path routing, primary context management, cost trade-offs, cache/tool overhead, compaction prep
 │   ├── dispatch.md                   # Internal 5W2H checklist/records, routing, diagnosis, work packages, handoffs, ledger
 │   ├── disambiguation.md             # Cross-stage disambiguation quick reference (carriers, states, review, metering)
 │   ├── supervision.md                # Coordination rulings, check cards, budget responses, watch, recovery
@@ -173,7 +174,7 @@ multi-session-orchestrator/
     ├── gate.test.mjs                 # Automated unit tests for gate.mjs
     ├── audit-cost.test.mjs           # Automated unit tests for audit-cost.mjs
     ├── inspect-sessions.test.mjs     # Automated loopback and incremental cursor tests for inspect-sessions.mjs
-    └── supervision-scenarios.md      # 7 tabletop multi-agent decision scenarios and evaluation criteria
+    └── supervision-scenarios.md      # 8 tabletop multi-agent decision scenarios and evaluation criteria
 ```
 
 ## Scope and License
