@@ -681,7 +681,7 @@ const plainObj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
 const hasOwnAny=(obj,keys)=>plainObj(obj)&&keys.some(k=>Object.hasOwn(obj,k)&&obj[k]!==undefined);
 
 const STANDARD_KEYS=['uncached','read','write','output','thinking','total','total_tokens'];
-const VENDOR_AMBIGUOUS_KEYS=['input_tokens','output_tokens','prompt_tokens','completion_tokens',
+const VENDOR_AMBIGUOUS_KEYS=['output_tokens','prompt_tokens','completion_tokens',
   'cached_input_tokens','cache_write_input_tokens','reasoning_output_tokens',
   'input_tokens_details','prompt_tokens_details','output_tokens_details','completion_tokens_details',
   'cache_read_input_tokens','cache_creation_input_tokens','cache_creation',
@@ -726,6 +726,17 @@ function resolveMetadataTime(candidates,at,warn){
   return {time:uniq[0]};
 }
 
+// Only an explicit creation time in a wrapped response distinguishes the
+// server clock from the logger's. Validate both, never average or round them.
+function resolveVendorTime(x,hasNestedUsage,innerCreated,otherTimes,at,warn){
+  const logged=[x.timestamp,x.time];
+  const response=[x.created_at,x.created,...innerCreated,...otherTimes];
+  if(!hasNestedUsage||!innerCreated.some(v=>v!=null))
+    return resolveMetadataTime([...logged,...response],at,warn);
+  const outer=resolveMetadataTime(logged,at,warn);
+  return outer.invalid?outer:resolveMetadataTime(response,at,warn);
+}
+
 function resolveAliasIdGroup(candidates,at,warn){
   const ids=[];
   for(const raw of candidates){
@@ -768,10 +779,19 @@ function hasMalformedContainer(values,at,warn){
   return false;
 }
 
+function ambiguousStandardUsage(u){
+  if(hasOwnAny(u,VENDOR_AMBIGUOUS_KEYS))return true;
+  if(!Object.hasOwn(u,'input_tokens'))return false;
+  // An isolated annotation may use either vendor convention. It must
+  // corroborate an explicit tuple in this container, never fill it in.
+  if(![u.uncached,u.read,u.write,u.output,u.input_tokens].every(integer))return true;
+  return u.input_tokens!==u.uncached&&u.input_tokens!==u.uncached+u.read+u.write;
+}
+
 function extractStandard(x,at,warn){
   if(hasMalformedContainer([x.usage],at,warn))return {error:true};
   const hasUsageObj=plainObj(x.usage);
-  if(hasOwnAny(x,VENDOR_AMBIGUOUS_KEYS)||(hasUsageObj&&hasOwnAny(x.usage,VENDOR_AMBIGUOUS_KEYS))){
+  if(ambiguousStandardUsage(x)||(hasUsageObj&&ambiguousStandardUsage(x.usage))){
     warn('ambiguousUsageFormat:'+at.file+':'+at.line);
     return {error:true};
   }
@@ -789,11 +809,13 @@ function extractStandard(x,at,warn){
     warn('usageContainerConflict:'+at.file+':'+at.line);
     return {error:true};
   }
+  const modelRes=uniqueDefined([x.model,x.usage?.model],'modelFieldConflict',at,warn);
+  if(modelRes.conflict)return {error:true};
   const tm=resolveMetadataTime([x.timestamp,x.created_at,x.created,x.time],at,warn);
   const reqId=resolveAliasIdGroup([x.requestId,x.request_id],at,warn);
   const respId=resolveAliasIdGroup([x.response_id,x.responseId,x.id],at,warn);
   if(tm.invalid||reqId.invalid||respId.invalid)return {error:true};
-  return {row:{...at,...parsed[0],time:tm.time,reqId:reqId.id,respId:respId.id,model:x.model??(hasUsageObj?x.usage.model:undefined)}};
+  return {row:{...at,...parsed[0],time:tm.time,reqId:reqId.id,respId:respId.id,model:modelRes.value}};
 }
 
 function parseOpenAiContainer(u,at,warn){
@@ -820,7 +842,8 @@ function extractOpenAi(x,at,warn){
   const body=plainObj(x.response)?x.response:null;
   if(hasMalformedContainer([x.usage,body?.usage],at,warn))return {error:true};
   const containers=[];
-  if(body&&plainObj(body.usage)&&hasOwnAny(body.usage,OPENAI_KEYS))containers.push(body.usage);
+  const wrapped=hasOwnAny(body?.usage,OPENAI_KEYS);
+  if(wrapped)containers.push(body.usage);
   if(plainObj(x.usage)&&hasOwnAny(x.usage,OPENAI_KEYS))containers.push(x.usage);
   if(hasOwnAny(x,OPENAI_KEYS))containers.push(x);
   if(!containers.length)return {skip:true};
@@ -836,7 +859,7 @@ function extractOpenAi(x,at,warn){
   }
   const modelRes=uniqueDefined([x.model,body?.model],'modelFieldConflict',at,warn);
   if(modelRes.conflict)return {error:true};
-  const tm=resolveMetadataTime([x.timestamp,x.created_at,x.created,x.time,body?.timestamp,body?.created_at,body?.created],at,warn);
+  const tm=resolveVendorTime(x,wrapped,[body?.created_at,body?.created],[body?.timestamp],at,warn);
   const reqId=resolveAliasIdGroup([x.requestId,x.request_id,body?.requestId,body?.request_id],at,warn);
   const respId=resolveAliasIdGroup([x.response_id,x.responseId,body?.response_id,body?.responseId,body?.id??x.id],at,warn);
   if(tm.invalid||reqId.invalid||respId.invalid)return {error:true};
@@ -848,17 +871,18 @@ function parseAnthropicContainer(u,at,warn){
   let write=u.cache_creation_input_tokens;
   if(u.cache_creation!==undefined&&u.cache_creation!==null){
     if(!plainObj(u.cache_creation)){warn('invalidUsage:'+at.file+':'+at.line);return {error:true};}
-    const e5=u.cache_creation.ephemeral_5m_input_tokens;
-    const e1h=u.cache_creation.ephemeral_1h_input_tokens;
-    if((e5!==undefined&&!integer(e5))||(e1h!==undefined&&!integer(e1h))){
+    const {ephemeral_5m_input_tokens:e5,ephemeral_1h_input_tokens:e1h,...other}=u.cache_creation;
+    if((e5!==undefined&&!integer(e5))||(e1h!==undefined&&!integer(e1h))||
+       (write==null&&Object.keys(other).length)){
       warn('invalidUsage:'+at.file+':'+at.line);return {error:true};
     }
-    if(e1h>0)warn('anthropic1hCacheWrite:'+at.file+':'+at.line);
-    const detailSum=(e5??0)+(e1h??0);
     if(e5!==undefined||e1h!==undefined){
-      if(write===undefined||write===null||!integer(write)||write!==detailSum){
+      const detailSum=(e5??0)+(e1h??0);
+      if(!integer(detailSum)||(write!==undefined&&write!==detailSum)){
         warn('invalidUsage:'+at.file+':'+at.line);return {error:true};
       }
+      write=detailSum;
+      if(e1h>0)warn('anthropic1hCacheWrite:'+at.file+':'+at.line);
     }
   }
   write??=0;
@@ -872,7 +896,8 @@ function extractAnthropic(x,at,warn){
   const msg=plainObj(x.message)?x.message:null;
   if(hasMalformedContainer([x.usage,msg?.usage],at,warn))return {error:true};
   const containers=[];
-  if(msg&&plainObj(msg.usage)&&hasOwnAny(msg.usage,ANTHROPIC_KEYS))containers.push(msg.usage);
+  const wrapped=hasOwnAny(msg?.usage,ANTHROPIC_KEYS);
+  if(wrapped)containers.push(msg.usage);
   if(plainObj(x.usage)&&hasOwnAny(x.usage,ANTHROPIC_KEYS))containers.push(x.usage);
   if(hasOwnAny(x,ANTHROPIC_KEYS))containers.push(x);
   if(!containers.length)return {skip:true};
@@ -888,7 +913,7 @@ function extractAnthropic(x,at,warn){
   }
   const modelRes=uniqueDefined([x.model,msg?.model],'modelFieldConflict',at,warn);
   if(modelRes.conflict)return {error:true};
-  const tm=resolveMetadataTime([x.timestamp,x.created_at,x.created,x.time,msg?.created_at],at,warn);
+  const tm=resolveVendorTime(x,wrapped,[msg?.created_at],[],at,warn);
   const reqId=resolveAliasIdGroup([x.requestId,x.request_id],at,warn);
   const respId=resolveAliasIdGroup([x.response_id,x.responseId,msg?.id??x.id],at,warn);
   if(tm.invalid||reqId.invalid||respId.invalid)return {error:true};
@@ -923,10 +948,9 @@ function parseGeminiContainer(u,at,warn){
 function extractGemini(x,at,warn){
   const body=plainObj(x.response)?x.response:null;
   if(hasMalformedContainer([x.usageMetadata,x.usage_metadata,body?.usageMetadata,body?.usage_metadata],at,warn))return {error:true};
-  const containers=[];
-  for(const cand of [body?.usageMetadata,body?.usage_metadata,x.usageMetadata,x.usage_metadata]){
-    if(plainObj(cand)&&hasOwnAny(cand,GEMINI_KEYS))containers.push(cand);
-  }
+  const containers=[body?.usageMetadata,body?.usage_metadata].filter(c=>hasOwnAny(c,GEMINI_KEYS));
+  const wrapped=containers.length>0;
+  for(const cand of [x.usageMetadata,x.usage_metadata])if(hasOwnAny(cand,GEMINI_KEYS))containers.push(cand);
   if(hasOwnAny(x,GEMINI_KEYS))containers.push(x);
   if(!containers.length)return {skip:true};
   const parsed=[];
@@ -941,7 +965,7 @@ function extractGemini(x,at,warn){
   }
   const modelRes=uniqueDefined([x.modelVersion,x.model_version,x.model,body?.modelVersion,body?.model_version,body?.model],'modelFieldConflict',at,warn);
   if(modelRes.conflict)return {error:true};
-  const tm=resolveMetadataTime([x.createTime,x.create_time,x.timestamp,x.created_at,x.created,x.time,body?.createTime,body?.create_time,body?.timestamp],at,warn);
+  const tm=resolveVendorTime(x,wrapped,[body?.createTime,body?.create_time],[x.createTime,x.create_time,body?.timestamp],at,warn);
   const reqId=resolveAliasIdGroup([x.requestId,x.request_id,body?.requestId,body?.request_id],at,warn);
   const respId=resolveAliasIdGroup([x.responseId,x.response_id,body?.responseId,body?.response_id,body?.id??x.id],at,warn);
   if(tm.invalid||reqId.invalid||respId.invalid)return {error:true};

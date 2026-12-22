@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import {sanitizeModelId,resolveEndpoints} from '../scripts/lookup-price.mjs';
+import {sanitizeModelId,resolveEndpoints,extractGoogleTable,extractOpenAiRow,extractAnthropicRows} from '../scripts/lookup-price.mjs';
 
 const cli=fileURLToPath(new URL('../scripts/lookup-price.mjs',import.meta.url));
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'lookup-price-test-'));
@@ -274,6 +274,22 @@ Long context applies strictly above 272k tokens.
         id:'vendor/nonarray-override',
         pricing:{prompt:'0.000002',completion:'0.00001',overrides:'bad'}
       },
+      ...Object.entries({
+        'new-condition':[{region:'zone-a',prompt:'0.000004'}],
+        'new-bounded':[{min_prompt_tokens:200000,region:'zone-a',prompt:'0.000004'}],
+        'new-mixed':[{region:'zone-a',prompt:'0.000004'},{min_prompt_tokens:500,prompt:'0.000006'}],
+        'null-item':[null],
+        'bad-threshold':[{region:'zone-a',min_prompt_tokens:0.5,prompt:'0.000004'}],
+        'bad-global-price':[{region:'zone-a',prompt:'-1'}],
+        'no-condition':[{prompt:'0.000004'}],
+        'no-rate':[{region:'zone-a'}],
+        'null-rate':[{region:'zone-a',input_cache_read:null}],
+        'null-condition':[{region:null,prompt:'0.000004'}],
+        'empty-condition':[{region:[],prompt:'0.000004'}],
+        'opaque-condition':[{region:{},prompt:'0.000004'}],
+        'global-schedule':[{utc_days:[1],region:'zone-a',prompt:'0.000004'}],
+        'bad-mixed':[{region:'zone-a',prompt:'0.000004'},{}]
+      }).map(([name,overrides])=>({id:'vendor/'+name,pricing:{prompt:'0.000002',completion:'0.00001',overrides}})),
       {
         id:'othervendor/gpt-cross-vendor',
         pricing:{prompt:'0.000001',completion:'0.000002'}
@@ -390,6 +406,52 @@ test('dual-track lookup parses Google, OpenAI, and Anthropic official .md docs p
   assert.deepEqual(a.results[0].api.openrouter.rule,{rates:[2,0.1,2.5,10]});
 });
 
+test('Google excerpts require independent Paid Tier evidence for every Standard table and section',()=>{
+  const check=content=>extractGoogleTable('## Probe {#gemini-probe}\nStandard\n'+content,'gemini-probe');
+  const head='<tr><th>Type</th><th>Free Tier</th><th>Paid Tier</th></tr>';
+  const row=price=>'<tr><td>Input</td><td>Free</td><td>'+price+'</td></tr>';
+  const title=(tag,text,span=3)=>'<tr><'+tag+' colspan="'+span+'">'+text+'</'+tag+'></tr>';
+  const pair='<tr><th>Type</th><th>Paid Tier</th></tr><tr><td>Audio</td><td>$7</td></tr>';
+  const table=body=>'<table>'+body+'</table>';
+  const first=table(head+title('th','Text')+row('$2')+title('td','Images and video')+row('$4'));
+  const second=table(pair);
+  for(const separator of ['\nBatch\n','\n#### Priority pricing\n','\n### Other pricing\n','\n## Other model\n',
+    '\n### Text Batch pricing\n','\n### Text output (Priority)\n','\n#### Other model\n']){
+    const r=check('### Text\n'+first+'\n###  Audio and video\n'+second+separator+table(head+row('$99')));
+    assert.equal(r.ok,true);
+    for(const s of ['$2','$4','$7','Audio and video'])assert(r.excerpt.includes(s));
+    assert(!r.excerpt.includes('$99'));
+  }
+  assert.equal(check(table(head+row('$2')+pair)).ok,true);
+  for(const bad of [
+    first+table(head+row('N/A')),table(head+row('N/A'))+second,
+    table(head+row('N/A')+pair),table(pair+head+row('N/A')),first+'<table>'+pair,
+    table(head+title('td','Free')+row('$2')),table(head+title('td','$2')+row('$2')),
+    table(head+title('td','Audio',2)+row('$2')),table(head+title('th','Paid Tier')+row('$2')),
+    table(head+title('th','Free Tier')+row('Free')),table(head+title('th','Text')),
+    table(head+'<tr><td>Text</td><td colspan="2">Free</td></tr>'+row('$1')),
+    table(head+'<tr><td rowspan="2">Input</td><td>Free</td><td>$2</td></tr>'+title('th','Audio',2))
+  ])assert.equal(check(bad).reason,'INCOMPLETE_STANDARD_TABLE',bad);
+});
+
+test('text pricing requires unique non-cache columns with actual text rates in multimodal tables',()=>{
+  for(const [extract,heading,model] of [[extractOpenAiRow,'### Standard pricing data','gpt-probe'],
+    [extractAnthropicRows,'## Model pricing','claude-probe']]){
+    const check=(header,prices)=>extract([heading,'| Model | '+header+' |',
+      '| --- |'+ ' --- |'.repeat(header.split('|').length),'| '+model+' | '+prices+' |'].join('\n'),model);
+    const mixed='Audio Input | Input (Text) | Cached Input | Image input | Text output | Audio Output';
+    const ok=check(mixed,'$8 | $2 | $1 | $4 | $7 | $9');
+    assert.equal(ok.ok,true);
+    assert(ok.excerpt.includes(mixed));
+    assert.equal(check('Base Input Tokens | Voice Input | Output Tokens','$2 | $3 | $4').ok,true);
+    assert.equal(check(mixed,'$8 | N/A | $1 | $4 | $7 | $9').ok,false);
+    assert.equal(check(mixed,'$8 | $2 | $1 | $4 | N/A | $9').ok,false);
+    for(const header of ['Audio Input | Cached Input | Output','Text Input | Video Input | Speech Output',
+      'Text Input | Text Input | Output','Text Input | Output | Text Output','Audio Input | Input / Output | Output'])
+      assert.equal(check(header,'$1 | $2 | $3').ok,false,header);
+  }
+});
+
 test('OpenRouter overrides, dynamic pricing rejection, models.dev fallback, and --emit-overlay',async()=>{
   const r=await runLookup(['gpt-custom-pro','gpt-only-modelsdev','--api-only','--api','both']);
   assert.equal(r.ok,true);
@@ -502,6 +564,27 @@ test('OpenRouter overrides, dynamic pricing rejection, models.dev fallback, and 
   assert.deepEqual(written.models['gpt-custom-pro'],[{rates:[4,0.4,null,20],above:272000,long:[8,0.8,null,30]}]);
   // Exclusive create prevents clobbering existing files.
   assert.match(await runLookup(['gpt-custom-pro','--api-only','--emit-overlay',overlay],2),/EEXIST/);
+});
+
+test('unbounded OpenRouter extensions yield marked base estimates without permitting malformed rules or export',async()=>{
+  const lookup=await runLookup(['vendor/new-condition','vendor/new-bounded','vendor/new-mixed','--api-only']);
+  const [global,bounded,mixed]=lookup.results.map(r=>r.api.openrouter);
+  assert.deepEqual(global.rule,{rates:[2,null,null,10]});
+  assert.equal(global.baseOnly,true);
+  assert.equal(global.unsupportedOverride,true);
+  assert.deepEqual(global.overridesUsdPer1M,[{prompt:4}]);
+  assert.equal(bounded.baseOnly,undefined);
+  assert.equal(bounded.unsupportedOverride,true);
+  assert.deepEqual(bounded.rule,{rates:[2,null,null,10],above:200000,long:null});
+  assert.equal(mixed.baseOnly,true);
+  assert.deepEqual(mixed.rule,{rates:[2,null,null,10],above:500,long:null});
+  const invalid=['null-item','bad-threshold','bad-global-price','no-condition','no-rate','null-rate','null-condition',
+    'empty-condition','opaque-condition','global-schedule','bad-mixed'];
+  const bad=await runLookup([...invalid.map(m=>'vendor/'+m),'--api-only'],1);
+  for(const r of bad.results)assert.equal(r.api.openrouter.reason,'UNSUPPORTED_OVERRIDE',r.model);
+  const file=path.join(root,'base-only.json');
+  assert.match(await runLookup(['gpt-custom-pro','vendor/new-condition','--api-only','--emit-overlay',file],2),/base-only/);
+  assert.equal(fs.existsSync(file),false);
 });
 
 test('sanitizeModelId and endpoint URL validator reject malformed IDs and non-HTTPS remote URLs',()=>{

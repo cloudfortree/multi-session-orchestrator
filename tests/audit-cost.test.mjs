@@ -1015,7 +1015,7 @@ test('mixed source groups, time windows and access modes keep their accounting b
     {model:'gpt-6.2-sol',usage:{input_tokens:100,output_tokens:10}},
     {model:'gpt-6.2-sol',usage:{total_tokens:500}}
   ])}).warnings.some(w=>w.includes('invalidUsage')));
-  assert(run(['--records','-','--format','anthropic'],1,{input:JSON.stringify({model:'claude-sonnet-5-5',usage:{input_tokens:100,output_tokens:10,cache_creation:{ephemeral_5m_input_tokens:500}}})}).warnings.some(w=>w.includes('invalidUsage')));
+  assert(run(['--records','-','--format','anthropic'],1,{input:JSON.stringify({model:'claude-sonnet-5-5',usage:{input_tokens:100,output_tokens:10,cache_creation_input_tokens:0,cache_creation:{ephemeral_5m_input_tokens:500}}})}).warnings.some(w=>w.includes('invalidUsage')));
   assert(run(['--records','-','--format','gemini'],1,{input:JSON.stringify({model:'gemini-4-neon',usageMetadata:{promptTokenCount:100,cachedContentTokenCount:150,toolUsePromptTokenCount:200,candidatesTokenCount:10}})}).warnings.some(w=>w.includes('invalidUsage')));
   assert(run(['--records','-','--format','gemini'],1,{input:JSON.stringify([
     {model:'gemini-4-neon',usageMetadata:{promptTokenCount:100,candidatesTokenCount:10,totalTokenCount:110}},
@@ -1696,7 +1696,7 @@ test('normalized aliases preserve local pricing history and vendor constraints',
   }
 });
 
-test('vendor-qualified prices match equivalent names and reject alias chains and foreign rates',async()=>{
+test('vendor-qualified prices match equivalent names and alias chains without accepting foreign rates',async()=>{
   const hits=[];
   const srv=http.createServer((req,res)=>{
     hits.push(req.url);
@@ -1768,13 +1768,16 @@ test('vendor-qualified prices match equivalent names and reject alias chains and
     assert.equal(sinceRes.totals.unpriced,1);
     assert.equal(sinceRes.totals.pricedBaseUsd,0.00905);
 
-    // P1-01 (3): normalized chained aliases (uppercase / models/ pointing to existing bundled alias) rejected exit 2.
-    for(const badTarget of ['GEMINI-HELIUM-LOW','models/gemini-helium-low','google/gemini-helium-low']){
-      const ovChain=path.join(root,'r7-chain-'+badTarget.replace(/[^a-z0-9]/gi,'_')+'.json');
-      write(ovChain,JSON.stringify({revision:'bad-chain',aliases:{'my-chain':badTarget}}));
-      assert.match(run(['--records','-','--extra-prices',ovChain],2,{
-        input:JSON.stringify({timestamp:at(1),model:'my-chain',uncached:100,output:10})
-      }),/Invalid or chained alias/);
+    // Normalized second hop into a bundled, versioned alias.
+    for(const target of ['GEMINI-HELIUM-LOW','models/gemini-helium-low','google/gemini-helium-low']){
+      const file=priceFile('normalized-chain',{aliases:{'my-chain':target}});
+      const result=await runAsync(['--records','-','--extra-prices',file,'--fetch-missing'],1,{
+        input:lines([priceRow('my-chain',1,beforePrice),priceRow('my-chain',2),priceRow('gemini-helium',2)]),env
+      });
+      assert.equal(result.byModel['gemini-helium'].requests,2);
+      assert.equal(result.totals.unpriced,1);
+      assert.equal(result.duplicates,1);
+      assert.equal(hits.length,0);
     }
 
     // P1-02: third-party (xAI, DeepSeek) provisional fetched prices never cross-bleed into explicit openai/ records in either API or order.
@@ -2066,19 +2069,23 @@ test('vendor aliases, conflicting catalog keys and neutral rate isolation are de
   }
 });
 
-// Each negative lookup test gets a loopback catalog. A stray request is observable
-// even if the catalog would have offered a valid price.
-async function guardedAudit(t){
+async function loopbackCatalog(t,data,fallback={}){
   const hits=[];
   const server=http.createServer((req,res)=>{
     hits.push(req.url);
     res.writeHead(200,{'content-type':'application/json'});
-    res.end(JSON.stringify({data:[{id:'openai/probe-other',pricing:{prompt:'0.000001',completion:'0.000002'}}]}));
+    res.end(JSON.stringify(req.url==='/catalog'?{data}:fallback));
   });
   await new Promise((resolve,reject)=>server.once('error',reject).listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise(resolve=>server.close(resolve)));
   const url='http://127.0.0.1:'+server.address().port;
   const env={PRICE_LOOKUP_OPENROUTER_URL:url+'/catalog',PRICE_LOOKUP_MODELS_DEV_URL:url+'/fallback'};
+  return {env,hits};
+}
+
+// A stray request is observable even if the catalog would have offered a valid price.
+async function guardedAudit(t){
+  const {env,hits}=await loopbackCatalog(t,[{id:'openai/probe-other',pricing:{prompt:'0.000001',completion:'0.000002'}}]);
   return async(args,records,exit=0,format='standard')=>{
     const report=await runAsync(['--records','-','--format',format,...args,'--fetch-missing'],exit,
       {env,input:JSON.stringify(records)});
@@ -2097,6 +2104,70 @@ const trialRate=[{rates:[9,null,null,5]}],alternateRate=[{rates:[1,0,0,2]}];
 const priceRow=(model,id=1,timestamp=priceAt)=>({model,id:String(id),timestamp,uncached:1000,output:10});
 const geminiCopy=modelVersion=>({modelVersion,responseId:'one-response',createTime:priceAt,
   usageMetadata:{promptTokenCount:1000,candidatesTokenCount:10,totalTokenCount:1010}});
+
+test('wrapped vendor records use server creation for cutoffs, deduplication and versioned prices',()=>{
+  const prices=priceFile('two-clocks',{models:{clock:[alternateRate[0],{since:priceAt,...trialRate[0]}]}});
+  for(const [format,wrapper,created,usage] of [
+    ['openai','response','created_at',{usage:{input_tokens:1000,output_tokens:10}}],
+    ['openai','response','created',{usage:{prompt_tokens:1000,completion_tokens:10}}],
+    ['anthropic','message','created_at',{usage:{input_tokens:1000,output_tokens:10}}],
+    ['gemini','response','createTime',{usageMetadata:{promptTokenCount:1000,candidatesTokenCount:10}}],
+    ['gemini','response','create_time',{usage_metadata:{prompt_token_count:1000,candidates_token_count:10}}]
+  ]){
+    const rec=(timestamp,time,id='a')=>({timestamp,[wrapper]:{id,model:'clock',[created]:time,...usage}});
+    const args=['--records','-','--format',format,'--extra-prices',prices];
+    const rows=[rec(priceAt,beforePrice),rec(Date.parse(priceAt)+350,Date.parse(beforePrice)/1000),
+      rec(Date.parse(priceAt)+3000,priceAt,'b')];
+    const r=run([...args,'--from',beforePrice,'--to',priceAt],0,{input:lines(rows)});
+    assert.deepEqual([r.totals.requests,r.duplicates,r.meteredThrough,r.totals.apiUsdExact],
+      [1,1,new Date(beforePrice).toISOString(),'0.00102']);
+    const later=run([...args,'--from',priceAt],0,{input:lines(rows)});
+    assert.deepEqual([later.totals.requests,later.totals.apiUsdExact],[1,'0.00905']);
+    const bad=run(args,1,{input:lines([rec('bad',priceAt),rec(priceAt,'bad'),
+      {...rec(priceAt,beforePrice),created_at:priceAt},{...rec(priceAt,beforePrice),time:beforePrice},
+      {...rec(priceAt,undefined),created:beforePrice},
+      {timestamp:priceAt,model:'clock',...usage,[wrapper]:{[created]:beforePrice}}])});
+    assert.equal(bad.totals.requests,0);
+    assert.equal(bad.warnings.filter(w=>w.includes('invalidTimestamp')).length,2);
+    assert.equal(bad.warnings.filter(w=>w.includes('timestampConflict')).length,4);
+    const copies=run(args,1,{input:lines([rec(priceAt,beforePrice),rec(priceAt,priceAt)])});
+    assert(copies.warnings.some(w=>w.includes('responseTimeConflict')));
+  }
+  const clash=run(['--records','-','--format','gemini'],1,{input:JSON.stringify({
+    timestamp:priceAt,response:{...geminiCopy('gemini-4-neon'),create_time:Date.parse(priceAt)+1}})});
+  assert(clash.warnings.some(w=>w.includes('timestampConflict')));
+});
+
+test('cache creation details can supply the total without masking invalid counts or a 1h write',()=>{
+  const args=['--records','-','--format','anthropic','--rate','meter=2,1,3,4'];
+  const detail=(five,hour,total,extra={})=>({timestamp:priceAt,model:'meter',usage:{
+    input_tokens:10,output_tokens:2,cache_creation_input_tokens:total,
+    cache_creation:{ephemeral_5m_input_tokens:five,ephemeral_1h_input_tokens:hour,...extra}}});
+  const r=run(args,0,{input:lines([detail(7),detail(7,0,7),detail(0)])});
+  assert.deepEqual([r.totals.requests,r.totals.write,r.totals.apiUsdExact],[3,14,'0.000126']);
+  const h=run(args,1,{input:lines([detail(7,4),detail(undefined,6)])});
+  assert.equal(h.totals.write,17);
+  assert.equal(h.warnings.filter(w=>w.includes('anthropic1hCacheWrite')).length,2);
+  const invalid=[detail(7,0,6),detail(7,0,null),detail(1,-1),detail(null),detail('5'),detail(0.5),
+    detail(Number.MAX_SAFE_INTEGER,1),detail(4,0,undefined,{ephemeral_1d_input_tokens:9})];
+  const bad=run(args,1,{input:lines(invalid)});
+  assert.equal(bad.totals.requests,0);
+  assert.equal(bad.warnings.filter(w=>w.includes('invalidUsage')).length,invalid.length);
+});
+
+test('standard accepts a corroborating input_tokens annotation only alongside a complete tuple',()=>{
+  const args=['--records','-','--rate','meter=2,1,3,4'];
+  const x={timestamp:priceAt,model:'meter'},u={uncached:10,read:3,write:2,output:4,total_tokens:19};
+  const r=run(args,0,{input:lines([{...x,...u,input_tokens:15},{...x,usage:{...u,input_tokens:10}}])});
+  assert.deepEqual([r.totals.requests,r.totals.raw,r.totals.apiUsdExact],[2,38,'0.00009']);
+  const invalid=[{input_tokens:13},{input_tokens:'15'},{input_tokens:null},{read:undefined},
+    {write:null},{output_tokens:4},{prompt_tokens:15},{total_tokens:18},{usage:{input_tokens:15}},
+    {usage:{...u,uncached:9,total_tokens:18}},{usage:{...u,model:'other'}}];
+  const bad=run(args,1,{input:lines(invalid.map(v=>({...x,...u,input_tokens:15,...v})))});
+  assert.equal(bad.totals.requests,0);
+  for(const why of ['ambiguousUsageFormat','invalidUsage','usageContainerConflict','modelFieldConflict'])
+    assert(bad.warnings.some(w=>w.includes(why)),why);
+});
 
 test('normalized provider prices take priority over fallback aliases before and after since',async t=>{
   const audit=await guardedAudit(t);
@@ -2182,13 +2253,19 @@ test('Codex context recovery preserves exact and ambiguous model evidence across
   }
 });
 
-test('provider-qualified chains are rejected before lookup, including a vendor inherited at runtime',async t=>{
+test('provider-qualified chains retain the vendor, including a vendor inherited at runtime',async t=>{
   const audit=await guardedAudit(t);
   for(const provider of ['openai','xai']){
     const input=provider+'/my-v1';
     for(const key of [input,'my-v1']){
-      const file=priceFile('vendor-chain',{aliases:{[key]:'probe-other',[provider+'/probe-other']:'target'}});
-      assert.match(await audit(['--extra-prices',file],priceRow(input),2),/Invalid or chained alias/);
+      const file=priceFile('vendor-chain',{aliases:{[key]:'probe-other',[provider+'/probe-other']:'target'},
+        models:{target:alternateRate,[provider+'/target']:trialRate}});
+      const report=await audit(['--extra-prices',file],priceRow(input));
+      assert.equal(report.byModel[provider+'/target'].baseUsdExact,'0.00905');
+      const foreign=priceFile('foreign-chain',{aliases:{[key]:'probe-other',[provider+'/probe-other']:'google/target'},
+        models:{'google/target':trialRate}});
+      const bad=await audit(['--extra-prices',foreign],priceRow(input),1);
+      assert(bad.warnings.some(w=>w.startsWith('modelVendorConflict:')));
     }
   }
   // A distinct unqualified alias does not form a chain with a vendor-qualified price.
@@ -2196,6 +2273,41 @@ test('provider-qualified chains are rejected before lookup, including a vendor i
     models:{'xai/probe-other':trialRate,neutral:alternateRate}});
   const r=await audit(['--extra-prices',valid],[priceRow('xai/my-v1'),priceRow('probe-other',2)]);
   assert.equal(r.totals.baseUsdExact,'0.01007');
+});
+
+test('alias cycles, depth and intermediate ambiguity fail before any lookup',async t=>{
+  const audit=await guardedAudit(t);
+  const chain=n=>Object.fromEntries(Array.from({length:n},(_,i)=>['hop'+i,'hop'+(i+1)]));
+  const good=priceFile('max-depth',{aliases:chain(16),models:{hop16:trialRate}});
+  assert.equal((await audit(['--extra-prices',good],priceRow('hop0'))).totals.apiUsdExact,'0.00905');
+  for(const [aliases,reason] of [[{a:'A'},/cycle/],[{a:'A',A:'other'},/cycle/],[{a:'models/B',b:'A'},/cycle/],
+    [{'google/a':'b','google/b':'models/GOOGLE/A'},/cycle/],[chain(17),/depth/],[{a:'models/models/b'},/target/]]){
+    const file=priceFile('invalid-chain',{aliases});
+    assert.match(run(['--list-prices','--extra-prices',file],2),reason);
+    assert.match(await audit(['--extra-prices',file],priceRow('unrelated'),2),reason);
+  }
+  // Replacing a local price with an alias closes a cycle across layers.
+  const dynamic=priceFile('runtime-cycle',{aliases:{a:'b','xai/b':'a'},models:{'xai/a':trialRate}});
+  const override=priceFile('runtime-layer',{aliases:{'xai/a':'b'}});
+  assert.equal((await audit(['--extra-prices',dynamic],priceRow('xai/a'))).totals.baseUsdExact,'0.00905');
+  assert.match(await audit(['--extra-prices',dynamic,'--extra-prices',override],priceRow('xai/a'),2),/cycle/);
+  const inherited=priceFile('runtime-depth',{aliases:{...chain(16),'xai/hop16':'end'}});
+  assert.equal(run(['--list-prices','--extra-prices',inherited]).ok,true);
+  assert.match(await audit(['--extra-prices',inherited],priceRow('xai/hop0'),2),/depth/);
+  const joined=priceFile('joined-chains',{aliases:{a:'b',b:'c',c:'d',C:'e',link:'middle',middle:'target'},
+    models:{target:trialRate,TARGET:alternateRate}});
+  const bad=await audit(['--extra-prices',joined],[priceRow('a'),priceRow('link',2)],1);
+  for(const why of ['ambiguousModelAlias','ambiguousModelPrice'])assert(bad.warnings.some(w=>w.startsWith(why)));
+  assert.equal(bad.totals.unpriced,2);
+});
+
+test('an excluded intermediate alias, unknown label or numeric enum never triggers a catalog request',async t=>{
+  const audit=await guardedAudit(t);
+  const file=priceFile('protected-hops',{unpriced:['xai/internal','private'],
+    aliases:{gateway:'middle',middle:'internal','xai/internal':'probe-other',private:'probe-other',
+      other:'models/PRIVATE',masked:'unknown',unknown:'probe-other',viaenum:'9001',9001:'probe-other'}});
+  const r=await audit(['--extra-prices',file],['xai/gateway','other','masked','viaenum'].map((m,i)=>priceRow(m,i)),1);
+  assert.deepEqual([r.totals.unpriced,r.pricing.provisional],[4,false]);
 });
 
 test('each price layer replaces earlier normalized models or aliases and rejects same-layer collisions',()=>{
@@ -2231,6 +2343,8 @@ test('bundled, custom and overlay unpriced lists are additive and prevent networ
   const custom=priceFile('custom-inherit',fixture);
   const inherited=await audit(['--prices',custom],routes.map((m,i)=>priceRow(m,i)),1);
   assert.equal(inherited.totals.unpriced,routes.length);
+  const empty=priceFile('custom-empty',{...fixture,unpriced:[]});
+  assert.equal((await audit(['--prices',empty],priceRow(routes[0]),1)).totals.unpriced,1);
   const own=priceFile('custom-extend',{...fixture,unpriced:['local-synthetic']});
   const extra=priceFile('extra-exclusions',{
     unpriced:['models/gemini-test-label','xai/test-router','synthetic-private'],
@@ -2243,4 +2357,69 @@ test('bundled, custom and overlay unpriced lists are additive and prevent networ
   assert.equal(extended.pricing.provisional,false);
   const invalid=priceFile('invalid-unpriced',{unpriced:'synthetic'});
   assert.match(run(['--list-prices','--extra-prices',invalid],2),/unpriced/);
+});
+
+test('only an explicit independent full price book can replace lookup exclusions',async t=>{
+  const {unpriced:[collision]}=JSON.parse(fs.readFileSync(new URL('../scripts/prices.json',import.meta.url),'utf8'));
+  const fixture={revision:'fixture',aliases:{},models:{sample:trialRate},inheritBundledUnpriced:false};
+  for(const fields of [{},{unpriced:null},{unpriced:['']},{unpriced:[],inheritBundledUnpriced:0}]){
+    const file=priceFile('invalid-independent',{...fixture,...fields});
+    assert.match(run(['--list-prices','--prices',file],2),/unpriced/i);
+  }
+  const overlay=priceFile('invalid-overlay',{inheritBundledUnpriced:false,unpriced:[]});
+  assert.match(run(['--list-prices','--extra-prices',overlay],2),/Unknown overlay key/);
+  const file=priceFile('independent',{...fixture,unpriced:['custom-private']});
+  const extra=priceFile('additional',{unpriced:['overlay-private']});
+  const args=['--records','-','--prices',file,'--extra-prices',extra];
+  const pricing={prompt:'0.000001',completion:'0.000002'};
+  const {env,hits}=await loopbackCatalog(t,[{id:collision,pricing},{id:'openai/probe-other',pricing}]);
+  const input=lines([priceRow(collision)]);
+  assert.equal((await runAsync(args,1,{env,input})).pricing.inheritBundledUnpriced,false);
+  const blocked=['custom-private','overlay-private','unknown','12345','models/models/bad'];
+  const guarded=await runAsync([...args,'--fetch-missing'],1,{env,input:lines(blocked.map((m,i)=>priceRow(m,i)))});
+  assert.equal(guarded.totals.unpriced,blocked.length);
+  assert.deepEqual(hits,[]);
+  const fetched=await runAsync([...args,'--fetch-missing'],0,{env,input});
+  assert.equal(fetched.totals.baseUsdExact,'0.00102');
+  assert.equal(fetched.pricing.provisional,true);
+  assert.equal(fetched.scope.provisional,true);
+  assert.equal(fetched.billing.basis,'provisionalApiReference');
+  assert.deepEqual(hits,['/catalog']);
+  const chain=priceFile('fetch-chain',{aliases:{gateway:'openai/bridge','openai/bridge':'probe-other'}});
+  const r=await runAsync([...args,'--extra-prices',chain,'--fetch-missing'],0,
+    {env,input:lines([priceRow('gateway'),priceRow('openai/probe-other')])});
+  assert.deepEqual(Object.keys(r.pricing.fetched),['openai/probe-other']);
+  assert.deepEqual([r.duplicates,r.totals.baseUsdExact,r.scope.provisional],[1,'0.00102',true]);
+  assert.deepEqual(hits,['/catalog','/catalog']);
+  // The bare alias supplies just the namespace. Reapplying it is not a second hop.
+  const qualify=priceFile('qualify-alias',{aliases:{'probe-other':'openai/probe-other'}});
+  const q=await runAsync([...args,'--extra-prices',qualify,'--fetch-missing'],0,
+    {env,input:lines([priceRow('probe-other'),priceRow('openai/probe-other')])});
+  assert.deepEqual([q.duplicates,q.totals.baseUsdExact,q.scope.provisional],[1,'0.00102',true]);
+  assert.deepEqual(hits,['/catalog','/catalog','/catalog']);
+});
+
+test('unknown price conditions preserve known thresholds and use marked base estimates only as a last resort',async t=>{
+  const pricing={prompt:'0.000001',completion:'0.000002'};
+  const extension={region:'test',prompt:'0.000003'};
+  const {env,hits}=await loopbackCatalog(t,[
+    {id:'vendor/base',pricing:{...pricing,overrides:[extension]}},
+    {id:'vendor/full',pricing:{...pricing,overrides:[extension]}},
+    {id:'vendor/bounded',pricing:{...pricing,overrides:[{...extension,min_prompt_tokens:1000}]}}
+  ],{vendor:{models:{full:{cost:{input:9,output:5}}}}});
+  const args=['--records','-','--fetch-missing'];
+  const r=await runAsync(args,0,{env,input:lines([priceRow('vendor/base'),priceRow('vendor/full',2)])});
+  assert.deepEqual(hits,['/catalog','/fallback']);
+  assert.deepEqual([r.pricing.provisional,r.scope.provisional,r.billing.basis],[true,true,'provisionalApiReference']);
+  assert.equal(r.pricing.fetched['vendor/base'].baseOnly,true);
+  assert.equal(r.pricing.fetched['vendor/base'].unsupportedOverride,true);
+  assert(r.notes.some(n=>n.startsWith('baseOnlyEstimate:')));
+  assert.equal(r.byModel['vendor/base'].apiUsdExact,'0.00102');
+  assert.equal(r.pricing.fetched['vendor/full'].source,'models-dev');
+  assert.equal(r.byModel['vendor/full'].apiUsdExact,'0.00905');
+  const b=await runAsync(args,1,{env,input:lines([priceRow('vendor/bounded'),{...priceRow('vendor/bounded',2),uncached:1001}])});
+  assert.deepEqual([b.totals.unpriced,b.totals.pricedApiUsd,b.totals.apiUsd],[1,0.00102,null]);
+  assert.equal(b.pricing.fetched['vendor/bounded'].unsupportedOverride,true);
+  assert.equal(b.pricing.fetched['vendor/bounded'].baseOnly,undefined);
+  assert.deepEqual(hits,['/catalog','/fallback','/catalog']);
 });

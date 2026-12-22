@@ -46,14 +46,16 @@ node scripts/audit-cost.mjs --project "Example" --output candidates.json
   --tier-factor TIER=N        likewise for a recorded request tier (e.g. fast=1.5)
                               factors multiply; list prices and budget fields stay unchanged
   --prices FILE               complete versioned base price map (default: sibling prices.json)
+                              to replace bundled lookup exclusions, set inheritBundledUnpriced
+                              to false and supply an explicit unpriced array in the full map
   --extra-prices FILE         partial overlay JSON {aliases?,models?,unpriced?,provisional?}, repeatable;
                               replaces the full version array for any named model
-                              unpriced extends the bundled list of IDs excluded from API lookup
+                              unpriced extends the active list of IDs excluded from API lookup
   --rate MODEL=U,R,W,O[@A:LU,LR,LW,LO]
                               inline USD/1M rate override (R/W allow null or -), repeatable;
                               applies across all timestamps for that model
-  --fetch-missing             opt-in ONLY: query free public APIs for uncataloged models (only sanitized model IDs;
-                              marks result provisional and blocks formal gate binding until verified)
+  --fetch-missing             opt-in ONLY: download public catalogs and match uncataloged models locally
+                              marks result provisional and blocks formal gate binding until verified
   --stage-id ID [--job-id ID] bind an aggregate stage report or a single job report to its card
   --reference NUMBER          fixed USD per million reference tokens (otherwise see reference.basis)
   --cold-threshold N          flag uncached input > N, cold if no cache read (off unless set)
@@ -530,9 +532,50 @@ function validateVersions(id,versions){
   });
 }
 
+const MAX_ALIAS_HOPS=16;
+
+// Validate the effective book and resolve live records with the same rules.
+// An unqualified alias can inherit a provider only when a record is read.
+function resolvePriceIdentity(prices,raw){
+  const input=parseModelIdentity(raw),start=canonicalModelKey(input);
+  if(!start.ok)return {identity:input.trimmed,name:input.trimmed,status:start.status};
+  let id=input,canon=start,blocked=false,visited;
+  for(;;){
+    const identity=canon.key;
+    const hit=prices.modelNormIndex.get(identity);
+    if(hit!==undefined){
+      // Only the original record can select an exact spelling in an ambiguous group.
+      if(hit===AMBIGUOUS_KEY&&(visited||!Object.hasOwn(prices.models,input.trimmed)))
+        return {identity,name:identity,status:'ambiguousPrice'};
+      const name=hit===AMBIGUOUS_KEY?input.trimmed:hit;
+      return {identity,name,status:'priced',versions:prices.models[name]};
+    }
+    blocked||=[identity,id.step1,id.bare,id.deepBare].some(
+      k=>!k||k==='unknown'||/^\d+$/.test(k)||prices.unpriced.has(k));
+    let alias=!visited&&Object.hasOwn(prices.aliases,input.trimmed)?input.trimmed:prices.aliasNormIndex.get(identity);
+    if(alias===undefined&&canon.vendor&&!id.bareVendor){
+      alias=prices.aliasNormIndex.get(id.bare);
+      // A bare alias may simply add a provider (foo -> vendor/foo). Once
+      // qualified, applying that same fallback again would create a false cycle.
+      if(alias!==undefined&&alias!==AMBIGUOUS_KEY&&canonicalKeyOf(prices.aliases[alias])===identity)
+        alias=undefined;
+    }
+    if(alias===undefined)return {identity,name:identity,status:blocked?'builtinUnpriced':'uncataloged'};
+    if(visited?.has(identity))throw Error('Alias cycle: '+identity);
+    if(alias===AMBIGUOUS_KEY)return {identity,name:identity,status:'ambiguousAlias'};
+    visited??=new Set();
+    if(visited.size>=MAX_ALIAS_HOPS)throw Error('Alias depth exceeds '+MAX_ALIAS_HOPS+': '+alias);
+    visited.add(identity);
+    id=parseModelIdentity(prices.aliases[alias]);
+    if(id.malformed)throw Error('Invalid alias target: '+alias);
+    canon=canonicalModelKey(id,canon.vendor);
+    if(!canon.ok)return {identity:start.key,name:input.trimmed,status:canon.status};
+  }
+}
+
 function priceBook(opt) {
-  const bundled=priceJson(new URL('prices.json',import.meta.url));
-  const base=opt.prices?priceJson(opt.prices):bundled;
+  const bundledFile=new URL('prices.json',import.meta.url);
+  const base=priceJson(opt.prices||bundledFile);
   if(!object(base)||typeof base.revision!=='string'||!base.revision.trim()||!object(base.aliases)||!object(base.models)||!Object.keys(base.models).length)
     throw Error('Expected revision, aliases and models');
   if(Object.hasOwn(base,'provisional')&&typeof base.provisional!=='boolean')
@@ -550,8 +593,13 @@ function priceBook(opt) {
       if(key)unpricedSet.add(key);
     }
   }
-  extendUnpriced(bundled.unpriced);
-  if(opt.prices)extendUnpriced(base.unpriced);
+  if(Object.hasOwn(base,'inheritBundledUnpriced')&&typeof base.inheritBundledUnpriced!=='boolean')
+    throw Error('inheritBundledUnpriced must be boolean');
+  const independent=opt.prices&&base.inheritBundledUnpriced===false;
+  if(independent&&!Object.hasOwn(base,'unpriced'))
+    throw Error('Expected explicit unpriced array when inheritBundledUnpriced is false');
+  if(opt.prices&&!independent)extendUnpriced(priceJson(bundledFile).unpriced);
+  extendUnpriced(base.unpriced);
 
   const canonicalTuple=arr=>arr?arr.map(x=>x?x.canonical:null):null;
   const encodeVersions=vs=>vs.map(v=>({
@@ -576,7 +624,7 @@ function priceBook(opt) {
         if(kind==='model'){
           group.entries.push([key,validateVersions(key,value)]);
         }else{
-          if(typeof value!=='string'||!value.trim())throw Error('Invalid or chained alias: '+key);
+          if(typeof value!=='string'||!value.trim())throw Error('Invalid alias: '+key);
           group.entries.push([key,value]);
         }
       }
@@ -633,12 +681,8 @@ function priceBook(opt) {
     const exact=Object.hasOwn(isModel?models:aliases,ck);
     index.set(ck,variants.size>1?AMBIGUOUS_KEY:exact?ck:representative);
   }
-  for(const [alias,target] of Object.entries(aliases)){
-    const aliasVendor=vendorOf(parseModelIdentity(alias));
-    const tck=canonicalKeyOf(target,aliasVendor);
-    if(parseModelIdentity(target).malformed||(tck&&aliasNormIndex.has(tck)))
-      throw Error('Invalid or chained alias: '+alias);
-  }
+  const lookup={models,aliases,modelNormIndex,aliasNormIndex,unpriced:unpricedSet};
+  for(const alias of Object.keys(aliases))resolvePriceIdentity(lookup,alias);
   const computeDecimals=(extra=[])=>{
     let d=MIN_RATE_DECIMALS;
     const scan=arr=>{if(!arr)return;for(const x of arr)if(x!==null)d=Math.max(d,x.fracDigits);};
@@ -657,17 +701,14 @@ function priceBook(opt) {
   const legacyDigest=hash(Object.fromEntries(Object.entries(legacyEnumRates).sort((a,b)=>a[0]<b[0]?-1:1).map(([k,r])=>[k,canonicalTuple(r)])));
   return {
     revision,
-    aliases,
-    models,
-    modelNormIndex,
-    aliasNormIndex,
+    ...lookup,
     legacyEnumRates,
     legacyDigest,
-    unpriced:unpricedSet,
     decimals:computeDecimals(),
     pricingMeta:{
       source:pricingSource,
       provisional,
+      ...(independent?{inheritBundledUnpriced:false}:{}),
       ...(overlays.length?{overlays}:{}),
       ...(inlineModels.length?{inlineRates:inlineModels}:{})
     },
@@ -767,52 +808,7 @@ const iso=n=>Number.isFinite(n)?new Date(n).toISOString():null;
 
 async function audit(opt) {
   const prices=priceBook(opt), warnings=[], seen=new Map(), events=[], fetchedModels=new Map();
-  function localPrice(identity,exactKey){
-    const hit=prices.modelNormIndex.get(identity);
-    if(hit===AMBIGUOUS_KEY){
-      // Only an original, exact spelling can select an otherwise ambiguous schedule.
-      if(exactKey!==undefined&&Object.hasOwn(prices.models,exactKey))
-        return {identity,name:exactKey,status:'priced',versions:prices.models[exactKey]};
-      return {identity,name:identity,status:'ambiguousPrice'};
-    }
-    if(hit!==undefined)return {identity,name:hit,status:'priced',versions:prices.models[hit]};
-  }
-  function excludedFromLookup(id){
-    return [id.step1,id.bare,id.deepBare].some(
-      k=>!k||k==='unknown'||/^\d+$/.test(k)||prices.unpriced.has(k));
-  }
-  function resolveModel(raw){
-    const input=parseModelIdentity(raw);
-    const canon=canonicalModelKey(input);
-    if(!canon.ok)return {identity:input.trimmed,name:input.trimmed,status:canon.status};
-    const direct=localPrice(canon.key,input.trimmed);
-    if(direct)return direct;
-
-    // Only the full input qualifies for an exact alias match. A bare fallback
-    // is always a normalized lookup, even if the folded spelling is registered.
-    let alias=Object.hasOwn(prices.aliases,input.trimmed)?input.trimmed:prices.aliasNormIndex.get(canon.key);
-    if(alias===undefined&&input.declaredVendor&&!input.bareVendor)
-      alias=prices.aliasNormIndex.get(input.bare);
-    if(alias===AMBIGUOUS_KEY)return {identity:canon.key,name:canon.key,status:'ambiguousAlias'};
-
-    let target=input,identity=canon.key;
-    if(alias!==undefined){
-      const aliasVendor=vendorOf(parseModelIdentity(alias));
-      const conflict={identity:canon.key,name:input.trimmed,status:'vendorConflict'};
-      if(canon.vendor&&aliasVendor&&canon.vendor!==aliasVendor)return conflict;
-      target=parseModelIdentity(prices.aliases[alias]);
-      const resolved=canonicalModelKey(target,canon.vendor||aliasVendor);
-      if(!resolved.ok)return {...conflict,status:resolved.status};
-      identity=resolved.key;
-      // A bare alias can acquire a provider only when a record is read.
-      if(prices.aliasNormIndex.has(identity))throw Error('Invalid or chained alias: '+alias);
-      const price=localPrice(identity);
-      if(price)return price;
-    }
-    const blocked=prices.unpriced.has(identity)||excludedFromLookup(target)||
-      (target!==input&&excludedFromLookup(input));
-    return {identity,name:identity,status:blocked?'builtinUnpriced':'uncataloged'};
-  }
+  const resolveModel=raw=>resolvePriceIdentity(prices,raw);
   opt.modelName=raw=>resolveModel(raw).identity;
   opt.unmapped=raw=>{
     const id=parseModelIdentity(raw);
@@ -965,7 +961,9 @@ async function audit(opt) {
         }
         try{
           fetchedModels.set(m,{versions:validateVersions(m,[info.rule]),provider:matchedProvider});
-          fetchedApiInfo[m]={source:info.source,matchedId:info.matchedId,url:info.url};
+          fetchedApiInfo[m]={source:info.source,matchedId:info.matchedId,url:info.url,
+            ...(info.unsupportedOverride?{unsupportedOverride:true}:{}),
+            ...(info.baseOnly?{baseOnly:true}:{})};
         }catch(e){
           warn('priceFetchFailed:'+m+':'+e.message);
         }
@@ -1201,6 +1199,8 @@ async function audit(opt) {
     quotaPercent:null
   };
   const notes=[...hints].map(([k,x])=>k+':count='+x.count+':first='+x.first);
+  if(Object.values(fetchedApiInfo).some(v=>v.baseOnly))
+    notes.unshift('baseOnlyEstimate:unresolved API overrides may change the price. See pricing.fetched');
   if(prices.pricingMeta.provisional)notes.push('provisionalApiPricing:verify against official vendor pricing.md before formal billing or gate binding');
 
   return {

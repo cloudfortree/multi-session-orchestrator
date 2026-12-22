@@ -4,6 +4,7 @@ import {test,after} from 'node:test';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import http from 'node:http';
 import {fileURLToPath} from 'node:url';
 import {spawn,spawnSync} from 'node:child_process';
 import {once} from 'node:events';
@@ -942,6 +943,56 @@ test('malformed policy and contradictory explicit levels fail with an actionable
     {maxReworkRounds:1.1}, {maxReviews:'1'}, {maxRechecks:-1}, {budgetLevels:[]}, {budgetLevels:{typo:.6}},
     {budgetLevels:{record:0}}, {budgetLevels:{reportRisks:1}}
   ]) assert.match(run({stage:example.stage,policy:bad},2),/policy/);
+});
+
+test('server-time usage through an alias chain exhausts a formal budget while 1h writes and API estimates cannot bind',async t=>{
+  const audit=path.join(path.dirname(cli),'audit-cost.mjs');
+  const prices=path.join(dir,'scoped-prices.json');
+  const created_at='2026-03-01T10:01:00Z',timestamp='2026-03-01T10:01:02Z';
+  fs.writeFileSync(prices,JSON.stringify({revision:'fixture',inheritBundledUnpriced:false,unpriced:[],
+    aliases:{gateway:'anthropic/relay','anthropic/relay':'target'},
+    models:{'anthropic/target':[{rates:[1,1,2,1]},{since:timestamp,rates:[1,1,0,1]}]}}));
+  const endpoints=[];
+  const server=http.createServer((req,res)=>{
+    endpoints.push(req.url);
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({data:[{id:'vendor/online',pricing:{prompt:'0.000001',completion:'0.000002',
+      input_cache_write:'0.000003',overrides:[{region:'test',prompt:'0.000009'}]}}]}));
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const url='http://127.0.0.1:'+server.address().port;
+  async function measure(name,cacheKey,online=false,exit=0){
+    const log=path.join(dir,name+'.jsonl'),report=path.join(dir,name+'.json');
+    fs.writeFileSync(log,JSON.stringify({timestamp,message:{model:online?'vendor/online':'gateway',created_at,
+      usage:{input_tokens:0,output_tokens:0,cache_creation:{[cacheKey]:500000}}}})+'\n');
+    const child=spawn(process.execPath,[audit,'--records',log,'--format','anthropic','--stage-id',card.stageId,
+      '--prices',prices,'--output',report,'--from',created_at,'--to',timestamp,...(online?['--fetch-missing']:[])],
+      {env:{...process.env,PRICE_LOOKUP_OPENROUTER_URL:url+'/catalog',PRICE_LOOKUP_MODELS_DEV_URL:url+'/fallback'}});
+    let err='';
+    child.stderr.on('data',chunk=>{err+=chunk;});
+    assert.equal((await once(child,'close'))[0],exit,err);
+    const data=JSON.parse(fs.readFileSync(report));
+    assert.equal(data.meteredThrough,new Date(created_at).toISOString());
+    return {data,stage:{report,scopeDigest:data.scopeDigest,meteredThrough:data.meteredThrough,baseline:true}};
+  }
+  const short='ephemeral_5m_input_tokens';
+  const local=await measure('server-clock',short);
+  assert.equal(local.data.totals.baseUsdExact,'1');
+  assert(run({stage:local.stage}).allowNextAction);
+  blocked({stage:{...local.stage,limits:{baseUsd:1},reserve:{baseUsd:0}}},'stage.baseUsd.exhausted');
+  const hour=await measure('hour-write','ephemeral_1h_input_tokens',false,1);
+  assert(hour.data.warnings.some(w=>w.includes('anthropic1hCacheWrite')));
+  blocked({stage:hour.stage},'stage.incompleteAudit');
+  assert.deepEqual(endpoints,[]);
+  const online=await measure('online-conditional',short,true);
+  assert.equal(online.data.pricing.fetched['vendor/online'].baseOnly,true);
+  assert.deepEqual(endpoints,['/catalog','/fallback']);
+  blocked({stage:online.stage},'stage.incompleteAudit');
+  online.data.pricing.provisional=false;
+  fs.writeFileSync(online.stage.report,JSON.stringify(online.data));
+  blocked({stage:online.stage},'stage.incompleteAudit');
 });
 
 test('v2 universal sources: gate accepts verified supplied records across vendors and rejects provisional/timeless/v1 reports',()=>{

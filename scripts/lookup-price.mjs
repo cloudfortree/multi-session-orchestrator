@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Dual-track model price lookup: official vendor .md docs + free public JSON APIs.
-// Privacy: only sanitized model IDs leave the machine; never send session IDs, paths, or prompts.
+// Fetch the configured documents/catalogs and match model IDs locally.
 import fs from 'node:fs';
 import path from 'node:path';
 import {parseArgs} from 'node:util';
@@ -147,17 +147,25 @@ export function extractGoogleTable(rawMd,modelId){
   }
   if(hits.length===0)return {ok:false,reason:'NOT_FOUND'};
   if(hits.length>1)return {ok:false,reason:'AMBIGUOUS'};
-  const sec=hits[0],k=sec.indexOf('\nStandard\n');
-  if(k<0)return {ok:false,reason:'NO_STANDARD_TABLE'};
-  const tail=sec.slice(k+9);
-  const stopIdx=[
-    ...['\nBatch\n','\nFlex\n','\nPriority\n'].map(x=>tail.indexOf(x)),
-    tail.search(/^#{1,3}\s+/m)
-  ].filter(x=>x>=0);
-  const std=stopIdx.length?tail.slice(0,Math.min(...stopIdx)):tail;
-  const p=std.indexOf('<table'),e=p>=0?std.indexOf('</table>',p):-1;
-  if(p<0||e<0)return {ok:false,reason:'NO_STANDARD_TABLE'};
-  const table=std.slice(p,e+8);
+  const sec=hits[0],standard=/^[ \t]*Standard[ \t]*$/m.exec(sec);
+  if(!standard)return {ok:false,reason:'NO_STANDARD_TABLE'};
+  const tail=sec.slice(standard.index+standard[0].length);
+  // Modality subheadings belong to Standard. Stop before another pricing
+  // mode or unrelated section, including a heading after the first table.
+  const boundaries=tail.matchAll(/^[ \t]*(?:#{1,6}[ \t]+(.+)|(?:Batch|Flex|Priority)\b.*)$/gim);
+  const stop=boundaries.find(([,title])=>!title||!/^(?:text|audio|video|images?)\b/i.test(title)||
+    /\b(?:batch|flex|priority)\b/i.test(title));
+  const std=stop?tail.slice(0,stop.index):tail;
+  const tables=[...std.matchAll(/<table\b[^>]*>[\s\S]*?<\/table\s*>/gi)];
+  if(!tables.length)return {ok:false,reason:'NO_STANDARD_TABLE'};
+  if(std.match(/<\/?table\b/gi).length!==tables.length*2||!tables.every(m=>validGoogleTable(m[0])))
+    return {ok:false,reason:'INCOMPLETE_STANDARD_TABLE'};
+  const last=tables.at(-1);
+  const excerpt=sec.split('\n')[0]+'\n'+std.slice(0,last.index+last[0].length).trim().replace(/\n{2,}/g,'\n');
+  return {ok:true,vendor:'gemini',excerpt};
+}
+
+function validGoogleTable(table){
   // Expand HTML table cells into a logical grid honoring colspan/rowspan and column-header scopes.
   const parseAttr=(attrs,name)=>{
     const m=new RegExp('\\b'+name+'\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|(\\S+))','i').exec(attrs);
@@ -185,11 +193,11 @@ export function extractGoogleTable(rawMd,modelId){
       while(grid[r][c]!==undefined)c++;
       const cs=cell.colspan,rs=cell.rowspan;
       if(!Number.isSafeInteger(cs)||cs<1||cs>20||!Number.isSafeInteger(rs)||rs<1||rs>50||r+rs>rawRows.length)
-        return {ok:false,reason:'INCOMPLETE_STANDARD_TABLE'};
+        return false;
       for(let dr=0;dr<rs;dr++){
         grid[r+dr]??=[];
         for(let dc=0;dc<cs;dc++){
-          if(grid[r+dr][c+dc]!==undefined)return {ok:false,reason:'INCOMPLETE_STANDARD_TABLE'};
+          if(grid[r+dr][c+dc]!==undefined)return false;
           grid[r+dr][c+dc]={tag:cell.tag,scope:cell.scope,text:cell.text,colspan:cs,rowspan:rs,
             origin:dr===0&&dc===0,rowOrigin:dr===0,colOrigin:dc===0};
         }
@@ -203,41 +211,44 @@ export function extractGoogleTable(rawMd,modelId){
     return true;
   };
   // Bind each data row to its own preceding column-header section and enforce full dense grid consistency.
-  let paidSections=0,inPaidSection=false,activePaidCol=-1,activeWidth=-1;
-  let hasPaidPrice=false,structuralError=false;
+  let paidSections=0,activePaidCol=-1,activeWidth=-1,hasPaidPrice=false;
   for(const row of grid){
     const originCells=row.filter(c=>c&&c.origin);
+    // A full-width label carries no price and leaves the column binding intact.
+    // Never skip a partial span, inherited cell, tier header or merged price.
+    const title=originCells[0];
+    if(activePaidCol>=0&&originCells.length===1&&title.colspan>1&&title.colspan===activeWidth&&
+       row.length===activeWidth&&title.rowspan===1&&/\p{L}/u.test(title.text)&&
+       !/\p{Sc}|\b(?:(?:free|unpaid|paid)(?:\s*tier)?|tier|batch|flex|priority|USD|N\/A)\b/iu.test(title.text))continue;
     const hasTh=originCells.some(c=>c.tag==='th');
     const hasExplicitColTh=originCells.some(c=>c.tag==='th'&&(c.scope==='col'||c.scope==='colgroup'));
     const allThOrEmptyTd=originCells.every(c=>c.tag==='th'?(c.scope!=='row'&&c.scope!=='rowgroup'):c.text==='');
     const isColumnHeader=row.length>0&&hasTh&&(hasExplicitColTh||allThOrEmptyTd);
     if(isColumnHeader){
       // Allow legitimate horizontal colspan on the header row itself, but never vertical rowspan bleeding from an earlier row.
-      if(row.some(c=>c&&!c.rowOrigin)||!isDenseRow(row,row.length)){structuralError=true;break;}
-      inPaidSection=false;activePaidCol=-1;activeWidth=row.length;
+      if(row.some(c=>c&&!c.rowOrigin)||!isDenseRow(row,row.length))return false;
+      if(activePaidCol>=0&&!hasPaidPrice)return false;
+      activePaidCol=-1;activeWidth=row.length;hasPaidPrice=false;
       const matches=[];
       row.forEach((cell,idx)=>{
         if(cell&&cell.origin&&cell.tag==='th'&&cell.scope!=='row'&&cell.scope!=='rowgroup'&&
            /\bpaid\s*tier\b/i.test(cell.text)&&!/\bunpaid\b/i.test(cell.text))
           matches.push({idx,colspan:cell.colspan});
       });
-      if(matches.length>1||(matches.length===1&&matches[0].colspan>1)){structuralError=true;break;}
+      if(matches.length>1||(matches.length===1&&matches[0].colspan>1))return false;
       if(matches.length===1){
         paidSections++;
-        if(paidSections>1){structuralError=true;break;}
-        inPaidSection=true;
         activePaidCol=matches[0].idx;
       }
       continue;
     }
-    if(!inPaidSection)continue;
-    if(!isDenseRow(row,activeWidth)){structuralError=true;break;}
+    if(activePaidCol<0)continue;
+    if(!isDenseRow(row,activeWidth))return false;
     const cell=row[activePaidCol];
-    if(!cell||cell.colspan>1){structuralError=true;break;}
+    if(!cell||cell.colspan>1)return false;
     if(cell.origin&&cell.tag==='td'&&/(?:\$\s*\d|\bfree\b)/i.test(cell.text))hasPaidPrice=true;
   }
-  if(structuralError||paidSections!==1||!hasPaidPrice)return {ok:false,reason:'INCOMPLETE_STANDARD_TABLE'};
-  return {ok:true,vendor:'gemini',excerpt:sec.split('\n')[0]+'\n'+table.replace(/\n{2,}/g,'\n')};
+  return paidSections>0&&(activePaidCol<0||hasPaidPrice);
 }
 
 function splitMarkdownRow(line){
@@ -277,8 +288,9 @@ function parsePriceTableHeader(headerLine){
   for(let i=1;i<hCols.length;i++){
     const c=hCols[i];
     const isCache=/\bcach(?:e[ds]?|ing)\b/.test(c);
+    const nonText=/\b(?:audio|speech|voice|images?|video|vision)\b/.test(c)&&!/\btext\b/.test(c);
     const hasIn=/\binput\b/.test(c),hasOut=/\boutput\b/.test(c);
-    if(isCache||(hasIn&&hasOut))continue;
+    if(isCache||nonText||(hasIn&&hasOut))continue;
     if(hasIn)inCols.push(i);
     if(hasOut)outCols.push(i);
   }
@@ -436,6 +448,11 @@ function parseOptionalPer1M(obj,key){
   return {present:true,value:r};
 }
 
+function simpleCondition(value){
+  const scalar=v=>typeof v==='string'?Boolean(v.trim()):typeof v==='boolean'||Number.isFinite(unwrapJsonNumber(v));
+  return Array.isArray(value)?value.length>0&&value.every(scalar):scalar(value);
+}
+
 function parseOpenRouterEntry(m,url){
   const p=m?.pricing;
   if(!plainObject(p))return {ok:false,reason:'NO_PRICING',id:m?.id,url};
@@ -449,7 +466,7 @@ function parseOpenRouterEntry(m,url){
   const r=rRes.value,w=wRes.value;
   const rule={rates:[u,r,w,o]};
   const overridesRaw=[];
-  let unsupportedOverride=false;
+  let unsupportedOverride=false,baseOnly=false;
   const condKeys=['min_prompt_tokens','utc_start','utc_end','utc_days'];
   const priceKeys=['prompt','input_cache_read','input_cache_write','completion'];
   if(p.overrides!==undefined&&p.overrides!==null){
@@ -482,10 +499,16 @@ function parseOpenRouterEntry(m,url){
       const hasValidMin=Number.isSafeInteger(minVal)&&minVal>=0&&(minSrc===null||/^\d+$/.test(minSrc));
       if(hasValidMin)thresholds.push(minVal);
       const hasTime=ov.utc_start!=null||ov.utc_end!=null||ov.utc_days!=null;
-      const unknownCond=Object.keys(ov).some(k=>!condKeys.includes(k)&&!priceKeys.includes(k));
-      if(invalidPrice||hasTime||unknownCond||!hasValidMin){
+      const extensions=Object.keys(ov).filter(k=>!condKeys.includes(k)&&!priceKeys.includes(k));
+      if(invalidPrice||hasTime||extensions.length||!hasValidMin){
         unsupportedOverride=true;
-        if(!hasValidMin)globalUnsupported=true;
+        if(!hasValidMin){
+          // A new condition with a well-formed price can still supply a last-resort
+          // base estimate. Never reinterpret malformed thresholds, prices or schedules.
+          if(extensions.length&&!hasTime&&!invalidPrice&&!Object.hasOwn(ov,'min_prompt_tokens')&&
+             extensions.every(k=>k.trim()&&simpleCondition(ov[k]))&&priceKeys.some(k=>cleanOv[k]!=null))baseOnly=true;
+          else globalUnsupported=true;
+        }
         continue;
       }
       const lu=Object.hasOwn(cleanOv,'prompt')?cleanOv.prompt:u;
@@ -510,6 +533,7 @@ function parseOpenRouterEntry(m,url){
     url,
     matchedId:m.id,
     rule,
+    ...(baseOnly?{baseOnly:true}:{}),
     overridesUsdPer1M:overridesRaw.length?overridesRaw:undefined,
     expirationDate:m.expiration_date??null,
     unsupportedOverride
@@ -666,7 +690,11 @@ export async function fetchMissingRates(modelIds,options={}){
     for(const api of apis){
       try{
         const res=await lookupPublicApi(clean,api,endpoints,cache);
-        if(res.ok){found=res;break;}
+        if(res.ok){
+          if(!res.baseOnly){found=res;break;}
+          found??=res;
+          continue;
+        }
         errors.push(api+':'+res.reason);
       }catch(e){
         errors.push(api+':'+(e.message||'FETCH_ERROR'));
@@ -688,8 +716,9 @@ node scripts/lookup-price.mjs claude-sonnet-5-5 --emit-overlay overlay.json
   --api-only           query public JSON API only (skip official .md doc)
   --emit-overlay FILE  write a NEW partial overlay JSON for audit-cost --extra-prices
                        (API-derived entries are marked provisional until verified against official docs)
+                       base-only estimates with unresolved conditions cannot be exported
   --pretty / --help    pretty JSON / print this message
-Privacy: sends only sanitized model IDs. Exit 0 if at least one requested track matched, 1 otherwise, 2 invalid args.`;
+Privacy: matches sanitized model IDs locally. Exit 0 if at least one requested track matched, 1 otherwise, 2 invalid args.`;
 
 async function main(){
   const {values:v,positionals}=parseArgs({allowPositionals:true,options:{
@@ -726,7 +755,9 @@ async function main(){
         try{entry.api[api]=await lookupPublicApi(model,api,endpoints,cache);}
         catch(e){entry.api[api]={ok:false,source:api,reason:e.message||'FETCH_ERROR'};}
       }
-      const chosen=apis.map(a=>entry.api[a]).find(x=>x?.ok);
+      const chosen=apis.map(a=>entry.api[a]).find(x=>x?.ok&&!x.baseOnly);
+      if(v['emit-overlay']&&!chosen&&apis.some(a=>entry.api[a]?.baseOnly))
+        throw Error('Cannot export a base-only estimate with unresolved overrides: '+model);
       if(chosen){
         overlayModels[model.toLowerCase()]=[chosen.rule];
         overlaySources.add(chosen.url);
