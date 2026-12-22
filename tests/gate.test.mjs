@@ -400,14 +400,14 @@ test('watch distinguishes optional measurements from active limits and keeps the
   assert.equal((await watchFrames('drop-multiplier',[scaled,{stage:base}],0)).budgetStatus,'ok');
   assert.match(await watchFrames('raise-multiplier',[{stage:base},scaled]),/stageMultiplier/);
 });
-test('T01: a valid but older audit cannot lower the high-water mark or release reservations',async()=>{
+test('a valid but older audit cannot lower the high-water mark or release reservations',async()=>{
   const id='00000011-0000-4000-8000-000000000000',logs=path.join(dir,id,'.system_generated/logs');
   fs.mkdirSync(logs,{recursive:true});
   fs.writeFileSync(path.join(logs,'transcript.jsonl'),JSON.stringify({type:'PLANNER_RESPONSE',step_index:1,
     created_at:'2026-01-01T00:00:00Z',model:'gemini-4-neon',input_tokens:50000,output_tokens:12})+'\n');
   const file=path.join(dir,'cost.json');
   const audit=spawnSync(process.execPath,[path.join(path.dirname(cli),'audit-cost.mjs'),'--brain',dir,
-    '--ag',id,'--stage-id',card.stageId,'--job-id',card.id,'--output',file],{encoding:'utf8'});
+    '--source','ag:'+id,'--stage-id',card.stageId,'--job-id',card.id,'--output',file],{encoding:'utf8'});
   assert.equal(audit.status,0,audit.stderr);
   const report=JSON.parse(fs.readFileSync(file));
   const step={...budget(example.step,0),report:'cost.json',scopeDigest:report.scopeDigest,meteredThrough:report.meteredThrough,baseline:true};
@@ -430,12 +430,12 @@ test('T01: a valid but older audit cannot lower the high-water mark or release r
   fs.writeFileSync(path.join(logs,'transcript.jsonl'),JSON.stringify({type:'PLANNER_RESPONSE',step_index:1,
     created_at:'2026-01-01T00:00:00Z',model:'gemini-4-neon',input_tokens:4000,output_tokens:12})+'\n');
   assert.equal(spawnSync(process.execPath,[path.join(path.dirname(cli),'audit-cost.mjs'),'--brain',dir,
-    '--ag',id,'--stage-id',card.stageId,'--job-id',card.id,'--output',priorFile],{encoding:'utf8'}).status,0);
+    '--source','ag:'+id,'--stage-id',card.stageId,'--job-id',card.id,'--output',priorFile],{encoding:'utf8'}).status,0);
   const nextFile=path.join(dir,'cost-regressed.json');
   fs.writeFileSync(path.join(logs,'transcript.jsonl'),JSON.stringify({type:'PLANNER_RESPONSE',step_index:1,
     created_at:'2026-01-01T00:00:05Z',model:'gemini-4-neon',input_tokens:1500,output_tokens:12})+'\n');
   assert.equal(spawnSync(process.execPath,[path.join(path.dirname(cli),'audit-cost.mjs'),'--brain',dir,
-    '--ag',id,'--stage-id',card.stageId,'--job-id',card.id,'--output',nextFile],{encoding:'utf8'}).status,0);
+    '--source','ag:'+id,'--stage-id',card.stageId,'--job-id',card.id,'--output',nextFile],{encoding:'utf8'}).status,0);
   const priorRep=JSON.parse(fs.readFileSync(priorFile));
   const regStep={report:'cost-regressed.json',scopeDigest:priorRep.scopeDigest,meteredThrough:priorRep.meteredThrough,used:{requests:1}};
   blocked({step:regStep},'step.sourceHistoryRequired');
@@ -511,7 +511,7 @@ test('watch distinguishes repeated reports, legitimate refreshes and changed his
       model:'gemini-4-neon',input_tokens:500,output_tokens:4}));
     fs.writeFileSync(log,records.join('\n')+'\n');
     const report=path.join(dir,'bound-'+index+'.json');
-    tool('audit-cost','--brain',dir,'--ag',id,'--stage-id',card.stageId,'--job-id',card.id,'--output',report);
+    tool('audit-cost','--brain',dir,'--source','ag:'+id,'--stage-id',card.stageId,'--job-id',card.id,'--output',report);
     const {scopeDigest,meteredThrough}=JSON.parse(fs.readFileSync(report));
     return {report,scopeDigest,meteredThrough,baseline:true};
   }
@@ -569,12 +569,12 @@ test('watch distinguishes repeated reports, legitimate refreshes and changed his
   blocked({step:{...a,report:projected}},'step.incompleteAudit');
 });
 
-test('T02: review cannot be relabeled retry and action/kind mismatches are refused',()=>{
+test('review cannot be relabeled retry and action/kind mismatches are refused',()=>{
   blocked({action:'retry',kind:'review',sameFailure:0,reviews:1,rechecks:1,caseId:'x',runScope:'case'},'actionKindMismatch');
   blocked({action:'review',kind:'execution'},'actionKindMismatch');
   assert(run({action:'review',kind:'review'}).ok);
 });
-test('T03: limit reruns across cases, require an explicit full scope and async wakeup',()=>{
+test('limit reruns across cases, require an explicit full scope and async wakeup',()=>{
   const c={action:'suite',kind:'execution',caseId:'local',sameFailure:1,changedVariable:'input',
     error:'invalid key',invalidated:'one field',runScope:'full',reworkRounds:0,policy:{maxReworkRounds:1}};
   blocked(c,'fullReasonRequired');
@@ -591,7 +591,7 @@ test('T03: limit reruns across cases, require an explicit full scope and async w
     assert(run({...a,async:false,callback:'',deadline:''}).ok);
   }
 });
-test('T04: session hard limits apply before stage exhaustion',()=>{
+test('session hard limits apply before stage exhaustion',()=>{
   const step=structuredClone(example.step);
   Object.assign(step.limits,{sessionWallMinutes:60,sessionBaseUsd:10});
   Object.assign(step.used,{sessionWallMinutes:59,sessionBaseUsd:9.99});
@@ -614,7 +614,7 @@ test('price columns can differ between layers and every declared dimension remai
   stage.used.apiUsd=stage.limits.apiUsd;
   blocked({step,stage},'stage.apiUsd.exhausted');
 });
-test('T05: completion is collected once even if no further work is allowed',()=>{
+test('completion is collected once even if no further work is allowed',()=>{
   for(const [requests,status] of [[6,'ok'],[8,'blocked'],[10,'exhausted']]){
     const r=run({action:'monitor',step:budget(example.step,requests),policy:{budgetLevels:{closeOnly:.8}},health:{state:'done',
       lastProgress:'2026-01-01T00:00:00Z',timeoutSeconds:300}},0,'watch');
@@ -629,7 +629,7 @@ test('read-only check accepts a single card on stdin',()=>{
   assert.equal(r.status,0,r.stderr);assert.equal(JSON.parse(r.stdout).allowNextAction,true);
 });
 
-test('G6: stage covers the job per source, previous source meters survive total growth',()=>{
+test('stage covers the job per source, previous source meters survive total growth',()=>{
   const ids=[1,2,3].map(i=>'0000000'+i+'-0000-4000-8000-000000000000');
   const log=(index,volumes)=>{
     const logs=path.join(dir,ids[index],'.system_generated/logs');
@@ -640,8 +640,8 @@ test('G6: stage covers the job per source, previous source meters survive total 
   };
   const audit=(name,which,job=false)=>{
     const target=path.join(dir,name+'.json');
-    const r=spawnSync(process.execPath,[path.join(path.dirname(cli),'audit-cost.mjs'),'--brain',dir,'--ag',
-      which.map(i=>ids[i]).join(','),'--stage-id',card.stageId,...(job?['--job-id',card.id]:[]),'--output',target],{encoding:'utf8'});
+    const r=spawnSync(process.execPath,[path.join(path.dirname(cli),'audit-cost.mjs'),'--brain',dir,'--source',
+      which.map(i=>'ag:'+ids[i]).join(','),'--stage-id',card.stageId,...(job?['--job-id',card.id]:[]),'--output',target],{encoding:'utf8'});
     assert.equal(r.status,0,r.stderr);
     const report=JSON.parse(fs.readFileSync(target));
     return {...budget(job?example.step:example.stage,0),report:target,scopeDigest:report.scopeDigest,
@@ -695,7 +695,7 @@ test('G6: stage covers the job per source, previous source meters survive total 
   blocked({stage:pin(audit('cutoff',[0,1]),current)},'stage.sourceRegression');
 });
 
-test('G6-R1: stage selection scope must cover step turns and grouped AG windows without gaps',()=>{
+test('stage selection scope must cover step turns and grouped AG windows without gaps',()=>{
   const auditCli=path.join(path.dirname(cli),'audit-cost.mjs');
   const codexHome=path.join(dir,'codex-home'),sessDir=path.join(codexHome,'sessions/2026/02/01');
   fs.mkdirSync(sessDir,{recursive:true});
@@ -722,10 +722,10 @@ test('G6-R1: stage selection scope must cover step turns and grouped AG windows 
     return {...budget(job?example.step:example.stage,0),report:target,scopeDigest:report.scopeDigest,
       meteredThrough:report.meteredThrough,baseline:true,used:{raw:0,requests:0,baseUsd:0,wallMinutes:1}};
   };
-  const stepB=runAudit('step-b',['--home',codexHome,'--codex',threadId,'--turn',turnB],true);
-  const stageAC=runAudit('stage-ac',['--home',codexHome,'--codex',threadId,'--turn',`${turnA},${turnC}`]);
-  const stageABC=runAudit('stage-abc',['--home',codexHome,'--codex',threadId,'--turn',`${turnA},${turnB},${turnC}`]);
-  const stageAll=runAudit('stage-all',['--home',codexHome,'--codex',threadId,'--from','2026-02-01T10:00:00Z']);
+  const stepB=runAudit('step-b',['--home',codexHome,'--source','codex:'+threadId,'--turns',turnB],true);
+  const stageAC=runAudit('stage-ac',['--home',codexHome,'--source','codex:'+threadId,'--turns',`${turnA},${turnC}`]);
+  const stageABC=runAudit('stage-abc',['--home',codexHome,'--source','codex:'+threadId,'--turns',`${turnA},${turnB},${turnC}`]);
+  const stageAll=runAudit('stage-all',['--home',codexHome,'--source','codex:'+threadId,'--from','2026-02-01T10:00:00Z']);
   blocked({step:binding(stepB),stage:binding(stageAC)},'stage.stepNotCovered');
   // A+C spans 10:01..10:03 and has more requests/cost than B, yet omits turn B.
   const omitted=run({step:stepB,stage:{...stageAC,hardLimits:{baseUsd:0.30},reserve:{raw:0,requests:0,baseUsd:0.02,wallMinutes:0}}},1);
@@ -738,14 +738,14 @@ test('G6-R1: stage selection scope must cover step turns and grouped AG windows 
 
   // User assumptions never change the gate's list price. A different price
   // book with a reused revision, however, cannot certify containment.
-  const adjusted=runAudit('step-adjusted',['--home',codexHome,'--codex',threadId,'--turn',turnB,'--model-factor','gpt-6.2-sol=1/3'],true);
+  const adjusted=runAudit('step-adjusted',['--home',codexHome,'--source','codex:'+threadId,'--turns',turnB,'--model-factor','gpt-6.2-sol=1/3'],true);
   assert.equal(adjusted.scopeDigest,stepB.scopeDigest);
   assert.deepEqual(run({step:adjusted,stage:stageABC}).levels,run({step:stepB,stage:stageABC}).levels);
   const rates=JSON.parse(fs.readFileSync(path.join(path.dirname(cli),'prices.json')));
   rates.models['gpt-6.2-sol'][0].rates[0]=3;
   const changed=path.join(dir,'other-prices.json');
   fs.writeFileSync(changed,JSON.stringify(rates));
-  const wrong=runAudit('stage-wrong-price',['--home',codexHome,'--codex',threadId,'--prices',changed]);
+  const wrong=runAudit('stage-wrong-price',['--home',codexHome,'--source','codex:'+threadId,'--prices',changed]);
   blocked({step:stepB,stage:wrong},'stage.stepNotCovered');
   blocked({step:binding(stepB),stage:binding(wrong)},'stage.stepNotCovered');
   // Legacy reports missing scope.priceDigest or carrying an invalid non-SHA256 digest must be rejected.
@@ -770,14 +770,14 @@ test('G6-R1: stage selection scope must cover step turns and grouped AG windows 
     {type:'PLANNER_RESPONSE',step_index:2,created_at:'2026-02-01T10:03:00Z',model:'gemini-4-neon',input_tokens:15000,output_tokens:100},
   ].map(x=>JSON.stringify(x)).join('\n')+'\n');
   const writeManifest=(name,obj)=>{const p=path.join(dir,name+'.manifest.json');fs.writeFileSync(p,JSON.stringify(obj));return p;};
-  const stepMid=runAudit('ag-step-mid',['--brain',dir,'--ag',agId,'--from','2026-02-01T10:01:30Z','--to','2026-02-01T10:02:30Z'],true);
+  const stepMid=runAudit('ag-step-mid',['--brain',dir,'--source','ag:'+agId,'--from','2026-02-01T10:01:30Z','--to','2026-02-01T10:02:30Z'],true);
   const gapManifest=writeManifest('ag-gap',{groups:[
-    {name:'early',role:'work',ag:[agId],from:'2026-02-01T10:00:00Z',to:'2026-02-01T10:01:30Z'},
-    {name:'late',role:'work',ag:[agId],from:'2026-02-01T10:02:30Z',to:'2026-02-01T10:04:00Z'},
+    {name:'early',role:'work',sources:['ag:'+agId],from:'2026-02-01T10:00:00Z',to:'2026-02-01T10:01:30Z'},
+    {name:'late',role:'work',sources:['ag:'+agId],from:'2026-02-01T10:02:30Z',to:'2026-02-01T10:04:00Z'},
   ]});
   const contiguousManifest=writeManifest('ag-contiguous',{groups:[
-    {name:'early',role:'work',ag:[agId],from:'2026-02-01T10:00:00Z',to:'2026-02-01T10:02:00Z'},
-    {name:'late',role:'work',ag:[agId],from:'2026-02-01T10:02:00Z',to:'2026-02-01T10:04:00Z'},
+    {name:'early',role:'work',sources:['ag:'+agId],from:'2026-02-01T10:00:00Z',to:'2026-02-01T10:02:00Z'},
+    {name:'late',role:'work',sources:['ag:'+agId],from:'2026-02-01T10:02:00Z',to:'2026-02-01T10:04:00Z'},
   ]});
   const stageGap=runAudit('ag-stage-gap',['--brain',dir,'--manifest',gapManifest]);
   const stageContiguous=runAudit('ag-stage-contiguous',['--brain',dir,'--manifest',contiguousManifest]);
@@ -796,23 +796,23 @@ test('G6-R1: stage selection scope must cover step turns and grouped AG windows 
     fs.writeFileSync(path.join(p,'transcript.jsonl'),JSON.stringify({type:'PLANNER_RESPONSE',step_index:0,created_at:ts,model:'gemini-4-neon',input_tokens:1000,output_tokens:50})+'\n');
   }
   const openManifest=writeManifest('ag-open-groups',{groups:[
-    {name:'early',role:'work',ag:[agA,agB],to:'2026-02-01T00:00:03Z'},
-    {name:'late',role:'work',ag:[agA,agB],from:'2026-02-01T00:00:03Z'},
+    {name:'early',role:'work',sources:['ag:'+agA,'ag:'+agB],to:'2026-02-01T00:00:03Z'},
+    {name:'late',role:'work',sources:['ag:'+agA,'ag:'+agB],from:'2026-02-01T00:00:03Z'},
   ]});
   const openGapManifest=writeManifest('ag-open-gap',{groups:[
-    {name:'early',role:'work',ag:[agA,agB],to:'2026-02-01T00:00:02Z'},
-    {name:'late',role:'work',ag:[agA,agB],from:'2026-02-01T00:00:03Z'},
+    {name:'early',role:'work',sources:['ag:'+agA,'ag:'+agB],to:'2026-02-01T00:00:02Z'},
+    {name:'late',role:'work',sources:['ag:'+agA,'ag:'+agB],from:'2026-02-01T00:00:03Z'},
   ]});
   const openStep=runAudit('ag-open-step',['--brain',dir,'--manifest',openManifest],true);
   const openStageSame=runAudit('ag-open-stage-same',['--brain',dir,'--manifest',openManifest]);
-  const openStageAll=runAudit('ag-open-stage-all',['--brain',dir,'--ag',`${agA},${agB}`]);
+  const openStageAll=runAudit('ag-open-stage-all',['--brain',dir,'--source',`ag:${agA},ag:${agB}`]);
   const openStageGap=runAudit('ag-open-stage-gap',['--brain',dir,'--manifest',openGapManifest]);
   assert(run({step:binding(openStep),stage:binding(openStageSame)}).ok);
   assert(run({step:binding(openStep),stage:binding(openStageAll)}).ok);
   blocked({step:binding(openStep),stage:binding(openStageGap)},'stage.stepNotCovered');
 });
 
-test('P1-03: deadline and health.lastProgress require valid ISO calendar timestamps with timezone',()=>{
+test('deadline and health.lastProgress require valid ISO calendar timestamps with timezone',()=>{
   for(const bad of ['2099','2099-02-31T00:00:00Z','2099-01-01T04:00:00','2099-01-01T24:00:00Z','2099-01-01T04:00:00+25:00']){
     blocked({deadline:bad},'noWakeup');
     blocked({action:'monitor',deadline:bad,health:{state:'running',timeoutSeconds:60,lastProgress:new Date().toISOString()}},'deadline');
@@ -834,7 +834,7 @@ test('P1-03: deadline and health.lastProgress require valid ISO calendar timesta
     scopeDigest:prevObj.scopeDigest,meteredThrough:prevObj.meteredThrough}))),previousReport:badPrev}},'step.sourceHistoryMismatch');
 });
 
-test('G7: hard ceilings tighten the stage baseline, projected custom dimensions apply across actions',()=>{
+test('hard ceilings tighten the stage baseline, projected custom dimensions apply across actions',()=>{
   const stage=structuredClone(example.stage);
   stage.limits.baseUsd=18;stage.used.baseUsd=18.1;
   blocked({stage},'stage.baseUsd.exhausted');
@@ -859,7 +859,7 @@ test('G7: hard ceilings tighten the stage baseline, projected custom dimensions 
   const r=run(review,1);
   for(const k of ['input','rounds','images'])assert(r.reasons.includes('step.'+k+'.exhausted'));
 });
-test('G8: dispatch, suite and retry share scope and rework limits',()=>{
+test('dispatch, suite and retry share scope and rework limits',()=>{
   const c={kind:'execution',caseId:'parse',runScope:'full',invalidated:'parser',fullReason:'integration',
     sameFailure:2,reworkRounds:0,minimalRepro:true,error:'wrong index',changedVariable:'one',policy:{minimalReproAt:2,maxReworkRounds:1}};
   for(const action of ['dispatch','suite','retry']){
@@ -876,7 +876,7 @@ test('G8: dispatch, suite and retry share scope and rework limits',()=>{
   assert(run({reworkRounds:0,policy:{maxReworkRounds:0}}).ok);
   blocked({...c,runScope:undefined,policy:{maxReworkRounds:0}},'reworkLimit');
 });
-test('G9: combined policies use the requested reproduction and arbitration points',()=>{
+test('combined policies use the requested reproduction and arbitration points',()=>{
   const retry={action:'retry',kind:'execution',caseId:'parse',runScope:'case',error:'err',changedVariable:'var',sameFailure:3,reworkRounds:2,staleRounds:2,minimalRepro:true};
   const policy={maxSameFailure:4,minimalReproAt:3,maxReworkRounds:3,maxStaleRounds:3};
   assert(run({...retry,policy}).ok);
@@ -942,4 +942,386 @@ test('malformed policy and contradictory explicit levels fail with an actionable
     {maxReworkRounds:1.1}, {maxReviews:'1'}, {maxRechecks:-1}, {budgetLevels:[]}, {budgetLevels:{typo:.6}},
     {budgetLevels:{record:0}}, {budgetLevels:{reportRisks:1}}
   ]) assert.match(run({stage:example.stage,policy:bad},2),/policy/);
+});
+
+test('v2 universal sources: gate accepts verified supplied records across vendors and rejects provisional/timeless/v1 reports',()=>{
+  const auditCli=path.join(path.dirname(cli),'audit-cost.mjs');
+  const oaLog=path.join(dir,'openai-api.jsonl');
+  fs.writeFileSync(oaLog,[
+    {id:'r1',timestamp:'2026-03-01T10:01:00Z',model:'gpt-6.2-sol',turn:'t-1',usage:{input_tokens:50000,output_tokens:500,total_tokens:50500}},
+    {id:'r2',timestamp:'2026-03-01T10:02:00Z',model:'gpt-6.2-sol',turn:'t-2',usage:{input_tokens:50000,output_tokens:500,total_tokens:50500}}
+  ].map(x=>JSON.stringify(x)).join('\n')+'\n');
+  const runAudit=(name,args,job=false)=>{
+    const target=path.join(dir,name+'.json');
+    const r=spawnSync(process.execPath,[auditCli,...args,'--stage-id',card.stageId,...(job?['--job-id',card.id]:[]),'--output',target],{encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);
+    const report=JSON.parse(fs.readFileSync(target));
+    return {...budget(job?example.step:example.stage,0),report:target,scopeDigest:report.scopeDigest,
+      meteredThrough:report.meteredThrough,baseline:true,used:{raw:0,requests:0,baseUsd:0,wallMinutes:1}};
+  };
+  const stepRec=runAudit('oa-step',['--records',oaLog,'--format','openai','--record-id','batch-1','--turns','t-1'],true);
+  const stageMissingTurn=runAudit('oa-stage-t2',['--records',oaLog,'--format','openai','--record-id','batch-1','--turns','t-2']);
+  const stageAll=runAudit('oa-stage-all',['--records',oaLog,'--format','openai','--record-id','batch-1']);
+  assert(run({step:binding(stepRec),stage:binding(stageAll)}).ok);
+  blocked({step:binding(stepRec),stage:binding(stageMissingTurn)},'stage.stepNotCovered');
+
+  // Provisional overlay pricing must be rejected by gate, even if pricing.provisional is tampered out.
+  const provOverlay=path.join(dir,'prov-ov.json');
+  fs.writeFileSync(provOverlay,JSON.stringify({revision:'prov',provisional:true,models:{'custom-x':[{rates:[2,0.2,null,10]}]}}));
+  const customLog=path.join(dir,'custom-x.jsonl');
+  fs.writeFileSync(customLog,JSON.stringify({timestamp:'2026-03-01T10:01:00Z',model:'custom-x',uncached:1000,output:100})+'\n');
+  const provStep=runAudit('prov-step',['--records',customLog,'--extra-prices',provOverlay],true);
+  blocked({step:binding(provStep)},'step.incompleteAudit');
+  const tampered=JSON.parse(fs.readFileSync(provStep.report,'utf8'));
+  tampered.pricing.provisional=false;
+  const tamperedPath=path.join(dir,'prov-tampered.json');
+  fs.writeFileSync(tamperedPath,JSON.stringify(tampered));
+  blocked({step:{...binding(provStep),report:tamperedPath}},'step.incompleteAudit');
+
+  // Timeless quick-calc records cannot pass gate (scope.timeless is true & meteredThrough is null).
+  const timelessLog=path.join(dir,'timeless.json');
+  fs.writeFileSync(timelessLog,JSON.stringify({model:'gpt-6.2-sol',uncached:1000,output:100}));
+  const timelessStep=runAudit('timeless-step',['--records',timelessLog],true);
+  blocked({step:binding(timelessStep)},'step.incompleteAudit');
+
+  // P0-01 in gate: mixed AG + generic record group with turns keeps AG usage and enforces hard limits.
+  const mixAgId='55555555-5555-4555-8555-555555555555';
+  const mixAgLogs=path.join(dir,mixAgId,'.system_generated/logs');
+  fs.mkdirSync(mixAgLogs,{recursive:true});
+  fs.writeFileSync(path.join(mixAgLogs,'transcript.jsonl'),JSON.stringify({
+    type:'PLANNER_RESPONSE',step_index:0,created_at:'2026-03-01T10:01:30Z',model:'gemini-4-neon',input_tokens:20000,output_tokens:500
+  })+'\n');
+  const mixGrpManifest=path.join(dir,'mix-p0-01.manifest.json');
+  fs.writeFileSync(mixGrpManifest,JSON.stringify({
+    records:[{path:oaLog,kind:'openai',id:'batch-mix',format:'openai'}],
+    groups:[{name:'mix',role:'work',sources:['ag:'+mixAgId,'openai:batch-mix'],turns:['t-1'],from:'2026-03-01T10:00:00Z',to:'2026-03-01T10:05:00Z'}]
+  }));
+  const mixGrpStage=runAudit('mix-p0-01-stage',['--brain',dir,'--manifest',mixGrpManifest]);
+  const mixAgStep=runAudit('mix-p0-01-ag-step',['--brain',dir,'--source','ag:'+mixAgId,'--from','2026-03-01T10:00:00Z','--to','2026-03-01T10:05:00Z'],true);
+  assert(run({step:binding(mixAgStep),stage:binding(mixGrpStage)}).ok);
+  blocked({stage:{...mixGrpStage,limits:{raw:60000},reserve:{raw:0}}},'stage.raw.exhausted');
+
+  // v1 report (missing schemaVersion:"2") is rejected.
+  const v1Obj=JSON.parse(fs.readFileSync(stepRec.report,'utf8'));
+  delete v1Obj.schemaVersion;
+  const v1Path=path.join(dir,'v1-report.json');
+  fs.writeFileSync(v1Path,JSON.stringify(v1Obj));
+  blocked({step:{...binding(stepRec),report:v1Path}},'step.incompleteAudit');
+
+  // P0-02: mixed timed + timeless records in one source must be rejected by gate.
+  const mixLog=path.join(dir,'mixed-time.jsonl');
+  fs.writeFileSync(mixLog,[
+    {timestamp:'2026-07-29T00:00:00Z',model:'gpt-5.6-luna',uncached:1000,output:10},
+    {model:'gpt-5.6-luna',uncached:1000,output:10}
+  ].map(x=>JSON.stringify(x)).join('\n')+'\n');
+  const mixStep=runAudit('mix-time-step',['--records',mixLog,'--at','2026-07-30T00:00:00Z'],true);
+  blocked({step:binding(mixStep)},'step.incompleteAudit');
+
+  // P0-03: inconsistent tampered metering fields are rejected, and optional reportDigest catches full rewrites.
+  const goodObj=JSON.parse(fs.readFileSync(stepRec.report,'utf8'));
+  const goodDigest=createHash('sha256').update(JSON.stringify(goodObj)).digest('hex');
+  assert(run({step:{...binding(stepRec),reportDigest:goodDigest}}).ok);
+  blocked({step:{...binding(stepRec),reportDigest:'0'.repeat(64)}},'step.reportTampered');
+  const fakeTotals=structuredClone(goodObj);
+  fakeTotals.totals.raw=1;fakeTotals.totals.baseUsd=0;fakeTotals.sessions[0].totals.raw=1;fakeTotals.sessions[0].totals.baseUsd=0;
+  const fakePath=path.join(dir,'tampered-totals.json');
+  fs.writeFileSync(fakePath,JSON.stringify(fakeTotals));
+  blocked({step:{...binding(stepRec),report:fakePath}},'step.incompleteAudit');
+
+  // P1-01: same-basename files in different dirs and format swaps cannot masquerade as the same source.
+  const dirA=path.join(dir,'sub-a'),dirB=path.join(dir,'sub-b');
+  fs.mkdirSync(dirA,{recursive:true});fs.mkdirSync(dirB,{recursive:true});
+  const fileA=path.join(dirA,'usage.jsonl'),fileB=path.join(dirB,'usage.jsonl');
+  const oaLine=JSON.stringify({id:'id-1',timestamp:'2026-03-01T10:01:00Z',model:'gpt-6.2-sol',usage:{input_tokens:10000,cached_input_tokens:4000,output_tokens:20}});
+  fs.writeFileSync(fileA,oaLine+'\n');
+  fs.writeFileSync(fileB,JSON.stringify({id:'id-2',timestamp:'2026-03-01T10:02:00Z',model:'gpt-6.2-sol',usage:{input_tokens:20000,cached_input_tokens:4000,output_tokens:20}})+'\n');
+  const stepA=runAudit('dir-a-step',['--records',fileA,'--format','openai','--record-kind','acct'],true);
+  const stageB=runAudit('dir-b-stage',['--records',fileB,'--format','openai','--record-kind','acct']);
+  blocked({step:binding(stepA),stage:binding(stageB)},'stage.stepNotCovered');
+  const formatSwap=runAudit('dir-a-anth',['--records',fileA,'--format','anthropic','--record-kind','acct'],true);
+  assert.notEqual(stepA.scopeDigest,formatSwap.scopeDigest);
+
+  // P1-06 & P1-R3: missing pricing/billing, apiLookup, fetched, missing warnings, mismatched ledger, and wrong usageSource rejected.
+  for(const [labelName,mutate] of [
+    ['no-pricing',o=>{delete o.pricing;}],
+    ['no-billing',o=>{delete o.billing;}],
+    ['api-lookup-bool',o=>{o.pricing.apiLookup=true;}],
+    ['api-lookup-str',o=>{o.pricing.apiLookup='true';}],
+    ['has-fetched',o=>{o.pricing.fetched={x:{source:'openrouter'}};}],
+    ['no-warnings',o=>{delete o.warnings;delete o.warningCount;}],
+    ['prov-basis',o=>{o.billing.basis='provisionalApiReference';}],
+    ['wrong-usage',o=>{o.usageSource='nativeRecords';}]
+  ]){
+    const copy=structuredClone(goodObj);
+    mutate(copy);
+    const p=path.join(dir,'bad-'+labelName+'.json');
+    fs.writeFileSync(p,JSON.stringify(copy));
+    blocked({step:{...binding(stepRec),report:p}},'step.incompleteAudit');
+  }
+  // Grouped ledger mismatch & unpriced group rejected.
+  const grpObj=JSON.parse(fs.readFileSync(mixGrpStage.report,'utf8'));
+  const badGrpName=structuredClone(grpObj);badGrpName.ledger.byGroup[0].name='other';
+  const badGrpPath=path.join(dir,'bad-grp-name.json');fs.writeFileSync(badGrpPath,JSON.stringify(badGrpName));
+  blocked({stage:{...binding(mixGrpStage),report:badGrpPath}},'stage.incompleteAudit');
+  const badGrpUnp=structuredClone(grpObj);badGrpUnp.ledger.byGroup[0].unpriced=1;
+  const badGrpUnpPath=path.join(dir,'bad-grp-unp.json');fs.writeFileSync(badGrpUnpPath,JSON.stringify(badGrpUnp));
+  blocked({stage:{...binding(mixGrpStage),report:badGrpUnpPath}},'stage.incompleteAudit');
+
+  // P0-R3 in gate: exact $2,000 across 2,000 records exhausts $2,000 cap; 8,000 dual-model valid report passes gate.
+  const exact2kLog=path.join(dir,'exact-2k-gate.jsonl');
+  const lines2k=[];
+  for(let i=0;i<2000;i++){
+    lines2k.push(JSON.stringify({id:'g2k-'+i,timestamp:new Date(Date.parse('2026-05-01T00:00:00Z')+i*1000).toISOString(),
+      model:'gpt-6.3-astra',uncached:i===0?124599:124499,read:19,write:0,output:100}));
+  }
+  fs.writeFileSync(exact2kLog,lines2k.join('\n')+'\n');
+  const exact2kStage=runAudit('exact-2k-stage',['--records',exact2kLog]);
+  blocked({stage:{...exact2kStage,limits:{baseUsd:2000},reserve:{baseUsd:0}}},'stage.baseUsd.exhausted');
+
+  const dual8kLog=path.join(dir,'dual-8k-gate.jsonl');
+  const lines8k=[];
+  for(let i=0;i<4000;i++){
+    lines8k.push(JSON.stringify({id:'d8a-'+i,timestamp:new Date(Date.parse('2026-05-01T00:00:00Z')+i*1000).toISOString(),
+      model:'gpt-6.2-sol',uncached:62550,read:45,write:0,output:0}));
+    lines8k.push(JSON.stringify({id:'d8b-'+i,timestamp:new Date(Date.parse('2026-05-01T02:00:00Z')+i*1000).toISOString(),
+      model:'gpt-6.3-astra',uncached:124999,read:19,write:0,output:0}));
+  }
+  fs.writeFileSync(dual8kLog,lines8k.join('\n')+'\n');
+  const dual8kStage=runAudit('dual-8k-stage',['--records',dual8kLog]);
+  assert(run({stage:binding(dual8kStage)}).ok);
+});
+
+test('watch refuses dropping reportDigest once enabled',async()=>{
+  const auditCli=path.join(path.dirname(cli),'audit-cost.mjs');
+  const log=path.join(dir,'watch-digest.jsonl');
+  fs.writeFileSync(log,JSON.stringify({id:'wd-1',timestamp:'2026-03-01T10:01:00Z',model:'gpt-6.2-sol',uncached:1000,output:10})+'\n');
+  const r1Path=path.join(dir,'wd-1.json'),r2Path=path.join(dir,'wd-2.json');
+  assert.equal(spawnSync(process.execPath,[auditCli,'--records',log,'--stage-id',card.stageId,'--job-id',card.id,'--output',r1Path],{encoding:'utf8'}).status,0);
+  fs.appendFileSync(log,JSON.stringify({id:'wd-2',timestamp:'2026-03-01T10:02:00Z',model:'gpt-6.2-sol',uncached:1000,output:10})+'\n');
+  assert.equal(spawnSync(process.execPath,[auditCli,'--records',log,'--stage-id',card.stageId,'--job-id',card.id,'--output',r2Path],{encoding:'utf8'}).status,0);
+  const o1=JSON.parse(fs.readFileSync(r1Path,'utf8')),o2=JSON.parse(fs.readFileSync(r2Path,'utf8'));
+  const d1=createHash('sha256').update(JSON.stringify(o1)).digest('hex');
+  const d2=createHash('sha256').update(JSON.stringify(o2)).digest('hex');
+  const f1={step:{report:r1Path,scopeDigest:o1.scopeDigest,reportDigest:d1,meteredThrough:o1.meteredThrough,baseline:true}};
+  const f2Ok={step:{report:r2Path,previousReport:r1Path,scopeDigest:o2.scopeDigest,reportDigest:d2,meteredThrough:o1.meteredThrough}};
+  const f2Drop={step:{report:r2Path,previousReport:r1Path,scopeDigest:o2.scopeDigest,meteredThrough:o1.meteredThrough}};
+  assert.equal((await watchFrames('digest-ok',[f1,f2Ok],0)).budgetStatus,'ok');
+  assert.match(await watchFrames('digest-drop',[f1,f2Drop]),/dropped step\.reportDigest/);
+});
+
+test('grouped budget limits, exact decimal rates and ledger metadata are enforced',()=>{
+  const auditCli=path.join(path.dirname(cli),'audit-cost.mjs');
+  const runAudit=(name,args,job=false)=>{
+    const target=path.join(dir,name+'.json');
+    const r=spawnSync(process.execPath,[auditCli,...args,'--stage-id',card.stageId,...(job?['--job-id',card.id]:[]),'--output',target],{encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);
+    const report=JSON.parse(fs.readFileSync(target));
+    return {...budget(job?example.step:example.stage,0),report:target,scopeDigest:report.scopeDigest,
+      meteredThrough:report.meteredThrough,baseline:true,used:{raw:0,requests:0,baseUsd:0,wallMinutes:1}};
+  };
+
+  // P0-T1: cross-file OpenAI duplicate in grouped manifest keeps in-window usage (9,230 raw) and exhausts 1,500 raw cap.
+  const fA=path.join(dir,'r3-a.jsonl'),fB=path.join(dir,'r3-b.jsonl');
+  const shared={id:'resp_r3_X',timestamp:'2026-07-30T00:05:00Z',model:'gpt-5.6-luna',usage:{input_tokens:9000,output_tokens:10}};
+  fs.writeFileSync(fA,[{id:'resp_r3_A',timestamp:'2026-07-29T00:05:00Z',model:'gpt-5.6-luna',usage:{input_tokens:100,output_tokens:10}},shared].map(x=>JSON.stringify(x)).join('\n')+'\n');
+  fs.writeFileSync(fB,[{id:'resp_r3_B',timestamp:'2026-07-30T00:06:00Z',model:'gpt-5.6-luna',usage:{input_tokens:100,output_tokens:10}},shared].map(x=>JSON.stringify(x)).join('\n')+'\n');
+  const mP0=path.join(dir,'r3-p0t1.manifest.json');
+  fs.writeFileSync(mP0,JSON.stringify({
+    records:[{path:fA,kind:'openai',id:'a',format:'openai'},{path:fB,kind:'openai',id:'b',format:'openai'}],
+    groups:[
+      {name:'day29',role:'work',sources:['openai:a'],from:'2026-07-29T00:00:00Z',to:'2026-07-30T00:00:00Z'},
+      {name:'day30',role:'work',sources:['openai:b'],from:'2026-07-30T00:00:00Z',to:'2026-07-31T00:00:00Z'}
+    ]
+  }));
+  const stageP0=runAudit('r3-p0t1-stage',['--manifest',mP0]);
+  blocked({stage:{...stageP0,limits:{raw:1500},reserve:{raw:0}}},'stage.raw.exhausted');
+
+  // P0-T3: 3,000 requests at 13-decimal rate totaling exact $100 exhausts $100 cap.
+  const fT3=path.join(dir,'r3-p0t3.jsonl');
+  fs.writeFileSync(fT3,Array.from({length:3000},(_,i)=>JSON.stringify({
+    id:'gt3-'+i,timestamp:new Date(Date.parse('2026-05-01T00:00:00Z')+i*1000).toISOString(),
+    model:'unit-test',uncached:100000,read:0,write:0,output:0
+  })).join('\n')+'\n');
+  const stageT3=runAudit('r3-p0t3-stage',['--records',fT3,'--rate','unit-test=0.3333333333334,-,-,0']);
+  blocked({stage:{...stageT3,limits:{baseUsd:100},reserve:{baseUsd:0}}},'stage.baseUsd.exhausted');
+
+  // P1-T2: undeclared group name + missing role, session meta.format mismatch, and invalid scope.options.dbOnly rejected.
+  const grpObj=JSON.parse(fs.readFileSync(stageP0.report,'utf8'));
+  const badRole=structuredClone(grpObj);
+  badRole.ledger.byGroup[0].name='rogue-group';
+  delete badRole.ledger.byGroup[0].role;
+  const badRolePath=path.join(dir,'r3-bad-role.json');
+  fs.writeFileSync(badRolePath,JSON.stringify(badRole));
+  blocked({stage:{...binding(stageP0),report:badRolePath}},'stage.incompleteAudit');
+
+  const badFmt=structuredClone(grpObj);
+  badFmt.sessions[0].meta.format='anthropic';
+  const badFmtPath=path.join(dir,'r3-bad-fmt.json');
+  fs.writeFileSync(badFmtPath,JSON.stringify(badFmt));
+  blocked({stage:{...binding(stageP0),report:badFmtPath}},'stage.incompleteAudit');
+
+  const badDbGrp=structuredClone(grpObj);
+  badDbGrp.scope.options={dbOnly:true};
+  badDbGrp.scopeDigest=createHash('sha256').update(JSON.stringify(badDbGrp.scope)).digest('hex');
+  const badDbGrpPath=path.join(dir,'r3-bad-db-grp.json');
+  fs.writeFileSync(badDbGrpPath,JSON.stringify(badDbGrp));
+  blocked({stage:{...binding(stageP0),report:badDbGrpPath,scopeDigest:badDbGrp.scopeDigest}},'stage.incompleteAudit');
+
+  const flatObj=JSON.parse(fs.readFileSync(stageT3.report,'utf8'));
+  flatObj.scope.options={dbOnly:true};
+  flatObj.scopeDigest=createHash('sha256').update(JSON.stringify(flatObj.scope)).digest('hex');
+  const badDbFlatPath=path.join(dir,'r3-bad-db-flat.json');
+  fs.writeFileSync(badDbFlatPath,JSON.stringify(flatObj));
+  blocked({stage:{...binding(stageT3),report:badDbFlatPath,scopeDigest:flatObj.scopeDigest}},'stage.incompleteAudit');
+});
+
+test('budget and reservation checks verify both displayed and exact amounts',()=>{
+  const auditCli=path.join(path.dirname(cli),'audit-cost.mjs');
+  const runAudit=(name,args,job=false)=>{
+    const target=path.join(dir,name+'.json');
+    const r=spawnSync(process.execPath,[auditCli,...args,'--stage-id',card.stageId,...(job?['--job-id',card.id]:[]),'--output',target],{encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);
+    const report=JSON.parse(fs.readFileSync(target));
+    return {...budget(job?example.step:example.stage,0),report:target,scopeDigest:report.scopeDigest,
+      meteredThrough:report.meteredThrough,baseline:true,used:{raw:0,requests:0,baseUsd:0,wallMinutes:1}};
+  };
+
+  // P0-Q1: 20,480 * 1,048,576 at 21-decimal rate 41.909515857696533203125 totals exact $900,000 and exhausts $900,000 integer cap.
+  const f900k=path.join(dir,'r4-900k.jsonl');
+  const baseTs=Date.parse('2026-07-29T00:00:00Z');
+  const rows900k=[];
+  for(let i=0;i<20480;i++){
+    rows900k.push(JSON.stringify({id:'g900k-'+i,timestamp:new Date(baseTs+i*1000).toISOString(),
+      model:'unit-test',uncached:1048576,read:0,write:0,output:0}));
+  }
+  fs.writeFileSync(f900k,rows900k.join('\n')+'\n');
+  const stage900k=runAudit('r4-900k-stage',['--records',f900k,'--rate','unit-test=41.909515857696533203125,-,-,0']);
+  blocked({stage:{...stage900k,limits:{baseUsd:900000},reserve:{baseUsd:0}}},'stage.baseUsd.exhausted');
+
+  // P1-Q2 (1): exact $0.97000000004 + reserve $0.03 = $1.00000000004 > $1 cap -> blocked (never allowed via 10-decimal rounding to 0.97).
+  const fSub1=path.join(dir,'r4-sub1.jsonl');
+  fs.writeFileSync(fSub1,JSON.stringify({id:'sub-1',timestamp:'2026-07-29T00:00:00Z',model:'unit-test',uncached:1000000,output:0})+'\n');
+  const stepSub1=runAudit('r4-sub1-step',['--records',fSub1,'--rate','unit-test=0.97000000004,-,-,0'],true);
+  blocked({step:{...stepSub1,limits:{baseUsd:1},reserve:{baseUsd:0.03}}},'step.baseUsd.exhausted');
+
+  // P1-Q2 (2): exact $0.12344012344 (rounds to 0.1234401234) hits exact cap 0.12344012344 -> blocked.
+  const fSub2=path.join(dir,'r4-sub2.jsonl');
+  fs.writeFileSync(fSub2,JSON.stringify({id:'sub-2',timestamp:'2026-07-29T00:00:00Z',model:'unit-test',uncached:1000001,output:0})+'\n');
+  const stepSub2=runAudit('r4-sub2-step',['--records',fSub2,'--rate','unit-test=0.12344,-,-,0'],true);
+  blocked({step:{...stepSub2,limits:{baseUsd:0.12344012344},reserve:{baseUsd:0}}},'step.baseUsd.exhausted');
+
+  // Independent tampering of exact-sum vs display-vs-exact consistency for both baseUsd and apiUsd.
+  const objSub1=JSON.parse(fs.readFileSync(stepSub1.report,'utf8'));
+  // (a) Top-level baseUsdExact altered while session/model exact totals unchanged -> exact sum mismatch.
+  const badSumBase=structuredClone(objSub1);
+  badSumBase.totals.baseUsdExact='0.97';
+  const badSumBasePath=path.join(dir,'r4-bad-sum-base.json');
+  fs.writeFileSync(badSumBasePath,JSON.stringify(badSumBase));
+  blocked({step:{...binding(stepSub1),report:badSumBasePath}},'step.incompleteAudit');
+  // (b) Display baseUsd altered while all exact values stay intact -> display consistency check rejects.
+  const badDispBase=structuredClone(objSub1);
+  badDispBase.totals.baseUsd=0.98;
+  const badDispBasePath=path.join(dir,'r4-bad-disp-base.json');
+  fs.writeFileSync(badDispBasePath,JSON.stringify(badDispBase));
+  blocked({step:{...binding(stepSub1),report:badDispBasePath}},'step.incompleteAudit');
+  // (c) Display apiUsd altered while exact values intact -> rejected.
+  const badDispApi=structuredClone(objSub1);
+  badDispApi.totals.apiUsd=0.98;
+  const badDispApiPath=path.join(dir,'r4-bad-disp-api.json');
+  fs.writeFileSync(badDispApiPath,JSON.stringify(badDispApi));
+  blocked({step:{...binding(stepSub1),report:badDispApiPath}},'step.incompleteAudit');
+  // (d) Top-level apiUsdExact altered while session/model exact totals unchanged -> rejected.
+  const badSumApi=structuredClone(objSub1);
+  badSumApi.totals.apiUsdExact='0.97';
+  const badSumApiPath=path.join(dir,'r4-bad-sum-api.json');
+  fs.writeFileSync(badSumApiPath,JSON.stringify(badSumApi));
+  blocked({step:{...binding(stepSub1),report:badSumApiPath}},'step.incompleteAudit');
+});
+
+test('budget response thresholds and watch policies compare exact decimals',async()=>{
+  const auditCli=path.join(path.dirname(cli),'audit-cost.mjs');
+  // P0-01 (1): manual card with exact 0.50000000000000006 used & budgetLevels triggers all 3 gates and blocks dispatch.
+  const exactCard={
+    ...card,
+    step:{
+      limits:{baseUsd:1},
+      used:{baseUsd:JSON.rawJSON('0.50000000000000006')},
+      reserve:{baseUsd:0.1}
+    },
+    policy:{
+      budgetLevels:{
+        verifyEvidence:JSON.rawJSON('0.50000000000000006'),
+        closeOnly:JSON.rawJSON('0.50000000000000006'),
+        reportRisks:JSON.rawJSON('0.50000000000000006')
+      }
+    }
+  };
+  const rExact=spawnSync(process.execPath,[cli,'check','--card','-'],{input:JSON.stringify(exactCard),encoding:'utf8',timeout:4000});
+  assert.equal(rExact.status,1,rExact.stderr+rExact.stdout);
+  const outExact=JSON.parse(rExact.stdout);
+  assert.equal(outExact.ok,false);
+  assert.equal(outExact.allowNextAction,false);
+  assert.equal(outExact.budgetStatus,'blocked');
+  assert.deepEqual(outExact.events,['verifyEvidence','closeOnly','reportRisks']);
+  for(const reason of ['missingProgressEvidence','scopeFrozen','riskReportRequired'])assert(outExact.reasons.includes(reason));
+
+  // P0-01 (1b): same exact 0.50000000000000006 via bound formal report + reportDigest also fires all 3 gates.
+  const fHalf=path.join(dir,'r5-half.jsonl');
+  fs.writeFileSync(fHalf,JSON.stringify({id:'h5-1',timestamp:'2026-07-29T00:00:00Z',model:'unit-test',uncached:1000000,output:0})+'\n');
+  const repHalfPath=path.join(dir,'r5-half-rep.json');
+  const ar=spawnSync(process.execPath,[auditCli,'--records',fHalf,'--rate','unit-test=0.50000000000000006,-,-,0',
+    '--stage-id',card.stageId,'--job-id',card.id,'--output',repHalfPath],{encoding:'utf8'});
+  assert.equal(ar.status,0,ar.stderr);
+  const repHalf=JSON.parse(fs.readFileSync(repHalfPath,'utf8'));
+  const repHalfDigest=createHash('sha256').update(JSON.stringify(repHalf)).digest('hex');
+  const boundExactCard={
+    ...card,
+    step:{
+      limits:{baseUsd:1},
+      used:{baseUsd:0},
+      reserve:{baseUsd:0.1},
+      report:repHalfPath,
+      scopeDigest:repHalf.scopeDigest,
+      reportDigest:repHalfDigest,
+      meteredThrough:repHalf.meteredThrough,
+      baseline:true
+    },
+    policy:exactCard.policy
+  };
+  const rBoundExact=spawnSync(process.execPath,[cli,'check','--card','-'],{input:JSON.stringify(boundExactCard),encoding:'utf8',timeout:4000});
+  assert.equal(rBoundExact.status,1,rBoundExact.stderr+rBoundExact.stdout);
+  const outBound=JSON.parse(rBoundExact.stdout);
+  assert.equal(outBound.allowNextAction,false);
+  assert.deepEqual(outBound.events,['verifyEvidence','closeOnly','reportRisks']);
+
+  // P0-01 (2): actual ratio 0.5 vs closeOnly 0.50000000000000001 must NOT prematurely freeze.
+  const noPrematureCard={
+    ...card,
+    step:{limits:{baseUsd:1},used:{baseUsd:0.5},reserve:{baseUsd:0.1}},
+    policy:{budgetLevels:{closeOnly:JSON.rawJSON('0.50000000000000001')}}
+  };
+  const rNoFreeze=spawnSync(process.execPath,[cli,'check','--card','-'],{input:JSON.stringify(noPrematureCard),encoding:'utf8',timeout:4000});
+  assert.equal(rNoFreeze.status,0,rNoFreeze.stderr+rNoFreeze.stdout);
+  const outNoFreeze=JSON.parse(rNoFreeze.stdout);
+  assert.equal(outNoFreeze.allowNextAction,true);
+  assert.deepEqual(outNoFreeze.events,[]);
+
+  // P1-01: watch catches sub-ULP raises of stageMultiplier (1 -> 1.00000000000000001 & omitted -> 1.00000000000000001)
+  // and budgetLevels (0.5 -> 0.50000000000000001 on terminal frame).
+  const baseWatchStage={stage:{limits:{baseUsd:1},used:{baseUsd:0.5}}};
+  const mRaise1=await watchFrames('r5-mult-raise',[
+    {...baseWatchStage,policy:{stageMultiplier:1}},
+    {...baseWatchStage,stage:{limits:{baseUsd:1},used:{baseUsd:1}},policy:{stageMultiplier:JSON.rawJSON('1.00000000000000001')}}
+  ]);
+  assert.match(mRaise1,/raised policy\.stageMultiplier/);
+  const mRaiseOmit=await watchFrames('r5-mult-omit-raise',[
+    {...baseWatchStage},
+    {...baseWatchStage,policy:{stageMultiplier:JSON.rawJSON('1.00000000000000001')}}
+  ]);
+  assert.match(mRaiseOmit,/raised policy\.stageMultiplier/);
+  const lvlRaise=await watchFrames('r5-lvl-raise',[
+    {...baseWatchStage,policy:{budgetLevels:{record:0.5}}},
+    {...baseWatchStage,policy:{budgetLevels:{record:JSON.rawJSON('0.50000000000000001')}}}
+  ]);
+  assert.match(lvlRaise,/raised policy\.budgetLevels\.record/);
 });

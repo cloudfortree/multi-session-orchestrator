@@ -129,7 +129,7 @@ export function preview(opt){
       if(via==='sameWorkspace')risk.push('workspaceOnly');
       if(r?.attached)risk.push('attached');
       tally[via]=(tally[via]||0)+1;
-      candidates.push({kind,id,via,projectId:r?.projectId||null,parents:[...parents.get(id)||[]],
+      candidates.push({source:kind+':'+id,kind,id,via,projectId:r?.projectId||null,parents:[...parents.get(id)||[]],
         title:r?.title?.split(/\r?\n/,1)[0].slice(0,100)||null,
         first:ag?firstLogTime(opt.brain,id):iso(r?.started),last:ag?iso(Date.parse(r?.modified)):iso(r?.updated),risk});
     }

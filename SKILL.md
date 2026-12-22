@@ -1,6 +1,6 @@
 ---
 name: multi-session-orchestrator
-description: Orchestrate Antigravity conversations, subagents and Codex threads. Use for multi-session dispatch, callback supervision, drift recovery, review and acceptance gates, or offline project token and equivalent USD audits. 总控、跨会话派单、会话接续与拆分、压缩后恢复编排、异常止损、无人值守、验收纠偏、项目或工作区查用量、查花费与成本复盘。Skip ordinary single-session work, isolated code reviews, standalone bridge calls, account rotation alone and conversation CRUD.
+description: Orchestrate Antigravity conversations, subagents and Codex threads, and run standardized token/USD cost audits across local sessions or generic OpenAI, Anthropic, and Gemini usage records. Use for multi-session dispatch, callback supervision, drift recovery, review and acceptance gates, or project/record token and USD metering with on-demand price lookup. 总控、跨会话派单、会话接续与拆分、压缩后恢复编排、异常止损、无人值守、验收纠偏、项目或通用记录查用量、查花费、补价与成本复盘。Skip ordinary single-session work, isolated code reviews, standalone bridge calls, account rotation alone and conversation CRUD.
 ---
 
 # 多会话总控
@@ -42,4 +42,4 @@ description: Orchestrate Antigravity conversations, subagents and Codex threads.
 
 ## 成本复盘
 
-只用本地 `scripts/audit-cost.mjs` 计量，勿另写日志解析或算价脚本；分段、冷启动与补价重算均沿用脚本参数。仅知项目或工作区时先[列候选](references/cost.md#项目候选)，范围已核准则[直接出数](references/cost.md#一键出数)。按需查[审查独立核算](references/cost.md#审查独立核算)、[关联与查漏](references/cost.md#关联与查漏)、[面板滞后](references/cost.md#cockpit-同步滞后)。区分[标价](references/cost.md#统一换算)、[用户指定倍率](references/cost.md#指定倍率)与[实付](references/cost.md#登录与实付)。缺价时按免费 API 与官方 `.md` 双轨[查证费率](references/cost.md#查证费率)，仅将已核单价经 `--prices` 重跑，评估浪费时核[效率与范围](references/cost.md#效率与范围)。金额优先放在行内代码或代码块内，使用裸 `$`（如 `$4`，勿写 `\$4`）。正文仅在宿主启用单 `$` 行内数学公式时按宿主规则处理，二者不混用。
+统一用 `scripts/audit-cost.mjs` 计量（支持 `--source` 本机来源及 `--records` 通用 OpenAI / Anthropic / Gemini / 标准记录），勿另写日志解析或算价脚本；分段、冷启动与补价重算均沿用脚本参数。仅知本机项目或工作区时先[列候选](references/cost.md#项目候选)，范围已核准则[直接出数](references/cost.md#一键出数)。按需查[审查独立核算](references/cost.md#审查独立核算)、[关联与查漏](references/cost.md#关联与查漏)、[面板滞后](references/cost.md#cockpit-同步滞后)。按[汇报口径](references/cost.md#汇报口径)依提问深度裁剪详略，首次交代后不反复粘贴免责套话，仅在 **API 与订阅** 接入方式变化或混用时显式说明。区分[标价](references/cost.md#统一换算)、[用户指定倍率](references/cost.md#指定倍率)与[实付](references/cost.md#登录与实付)。内置表未涵盖时先用 `--list-prices` 确认，再按[查证费率](references/cost.md#查证费率)经 `scripts/lookup-price.mjs` 双轨核价（快算可显式 `--fetch-missing` 标临时参考价，正式账经 `--extra-prices / --prices` 固化重跑）；评估浪费时核[效率与范围](references/cost.md#效率与范围)。金额优先放在行内代码或代码块内，使用裸 `$`（如 `$4`，勿写 `\$4`）。正文仅在宿主启用单 `$` 行内数学公式时按宿主规则处理，二者不混用。

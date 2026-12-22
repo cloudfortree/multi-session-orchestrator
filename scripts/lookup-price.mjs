@@ -1,0 +1,756 @@
+#!/usr/bin/env node
+// Dual-track model price lookup: official vendor .md docs + free public JSON APIs.
+// Privacy: only sanitized model IDs leave the machine; never send session IDs, paths, or prompts.
+import fs from 'node:fs';
+import path from 'node:path';
+import {parseArgs} from 'node:util';
+import {pathToFileURL} from 'node:url';
+
+const MODEL_RE=/^[a-z0-9][a-z0-9._:/-]{0,120}$/i;
+const DEC_STR_RE=/^(?:(\d+)(?:\.(\d+))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
+const TIMEOUT_MS=15000;
+export const MAX_RATE_DECIMALS=24;
+export const RAW_DEC=Symbol('rawDecimal');
+
+export function parseJsonPreserveDecimals(text){
+  return JSON.parse(text,(_k,v,ctx)=>{
+    if(typeof v==='number'&&ctx&&typeof ctx.source==='string')return {[RAW_DEC]:ctx.source,value:v};
+    return v;
+  });
+}
+
+export function unwrapJsonNumber(v){
+  return v&&typeof v==='object'&&RAW_DEC in v?v.value:v;
+}
+
+export function parseExactDecimal(input,{maxFracDigits=MAX_RATE_DECIMALS,shiftExp=0,minPositiveExp=-MAX_RATE_DECIMALS}={}){
+  let str;
+  if(input&&typeof input==='object'&&RAW_DEC in input)str=input[RAW_DEC];
+  else if(typeof input==='string')str=input.trim();
+  else if(typeof input==='number'){
+    if(!Number.isFinite(input)||input<0)return null;
+    str=input.toString();
+  }else return null;
+  const m=DEC_STR_RE.exec(str);
+  if(!m)return null;
+  const whole=m[1]||'0',frac=m[2]||m[3]||'';
+  const expRaw=m[4]?Number(m[4]):0;
+  if(!Number.isSafeInteger(expRaw)||Math.abs(expRaw)>10000)return null;
+  const trimmedLead=(whole+frac).replace(/^0+/,'');
+  if(!trimmedLead){
+    if(Math.abs(expRaw)>1000)return null;
+    return {sig:0n,exp10:0,fracDigits:0,canonical:'0',isZero:true};
+  }
+  const stripped=trimmedLead.replace(/0+$/,'');
+  const trailingZeros=trimmedLead.length-stripped.length;
+  const exp10=expRaw-frac.length+trailingZeros+shiftExp;
+  const msDigitPos=exp10+stripped.length-1;
+  const fracDigits=exp10<0?-exp10:0;
+  if(msDigitPos>12||fracDigits>maxFracDigits||msDigitPos<minPositiveExp)return null;
+  let canonical;
+  if(exp10>=0){
+    canonical=stripped+'0'.repeat(exp10);
+  }else{
+    const cut=stripped.length+exp10;
+    canonical=cut>0?stripped.slice(0,cut)+'.'+stripped.slice(cut):'0.'+'0'.repeat(-cut)+stripped;
+  }
+  return {sig:BigInt(stripped),exp10,fracDigits,canonical,isZero:false};
+}
+
+export function decimalToJsonRate(d){
+  if(d.isZero)return 0;
+  const n=Number(d.canonical);
+  if(Number.isFinite(n)){
+    const rt=parseExactDecimal(n,{maxFracDigits:MAX_RATE_DECIMALS,minPositiveExp:-MAX_RATE_DECIMALS});
+    if(rt&&rt.canonical===d.canonical)return n;
+  }
+  return d.canonical;
+}
+
+const DEFAULT_ENDPOINTS={
+  googleMd:'https://aistudio.google.com/docs/pricing.md',
+  openaiMd:'https://developers.openai.com/api/docs/pricing.md',
+  anthropicMd:'https://platform.claude.com/docs/en/about-claude/pricing.md',
+  openrouter:'https://openrouter.ai/api/v1/models',
+  modelsDev:'https://models.dev/api.json'
+};
+
+const plainObject=x=>x!==null&&typeof x==='object'&&!Array.isArray(x)&&!(RAW_DEC in x);
+
+function allowedUrl(raw,fallback){
+  const url=raw||fallback;
+  const u=new URL(url);
+  if(u.protocol==='https:')return u.href;
+  if(u.protocol==='http:'&&(u.hostname==='127.0.0.1'||u.hostname==='localhost'||u.hostname==='[::1]'))return u.href;
+  throw Error('Refused non-HTTPS price lookup URL: '+url);
+}
+
+export function resolveEndpoints(overrides={}){
+  return {
+    googleMd:allowedUrl(overrides.googleMd||process.env.PRICE_LOOKUP_GOOGLE_MD_URL,DEFAULT_ENDPOINTS.googleMd),
+    openaiMd:allowedUrl(overrides.openaiMd||process.env.PRICE_LOOKUP_OPENAI_MD_URL,DEFAULT_ENDPOINTS.openaiMd),
+    anthropicMd:allowedUrl(overrides.anthropicMd||process.env.PRICE_LOOKUP_ANTHROPIC_MD_URL,DEFAULT_ENDPOINTS.anthropicMd),
+    openrouter:allowedUrl(overrides.openrouter||process.env.PRICE_LOOKUP_OPENROUTER_URL,DEFAULT_ENDPOINTS.openrouter),
+    modelsDev:allowedUrl(overrides.modelsDev||process.env.PRICE_LOOKUP_MODELS_DEV_URL,DEFAULT_ENDPOINTS.modelsDev)
+  };
+}
+
+export function sanitizeModelId(raw){
+  const s=String(raw??'').trim().replace(/^models\//i,'');
+  if(!s||!MODEL_RE.test(s)||s.includes('..')||s.includes('//')||/^models\//i.test(s)||/^(?:openai|anthropic|google)\/models\//i.test(s))
+    throw Error('Invalid model ID for price lookup: '+String(raw??'').slice(0,64));
+  return s;
+}
+
+export function inferVendor(modelId){
+  const id=String(modelId??'').toLowerCase().replace(/^models\//,'');
+  if(id.startsWith('openai/')||/^(gpt-|o[134](?:$|[-.])|codex-|chatgpt-|computer-use-|chat-latest)/.test(id))return 'openai';
+  if(id.startsWith('anthropic/')||id.startsWith('claude-'))return 'anthropic';
+  if(id.startsWith('google/')||id.startsWith('gemini-'))return 'gemini';
+  return null;
+}
+
+async function fetchMarkdown(url){
+  const res=await fetch(url,{headers:{Accept:'text/markdown, text/plain;q=0.9'},signal:AbortSignal.timeout(TIMEOUT_MS)});
+  const ct=res.headers.get('content-type')||'';
+  if(!res.ok||!/(text\/markdown|text\/plain)/i.test(ct))throw Error('HTTP '+res.status+' '+ct);
+  return res.text();
+}
+
+async function fetchJson(url){
+  const res=await fetch(url,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(TIMEOUT_MS)});
+  const ct=res.headers.get('content-type')||'';
+  if(!res.ok||!ct.toLowerCase().includes('json'))throw Error('HTTP '+res.status+' '+ct);
+  return parseJsonPreserveDecimals(await res.text());
+}
+
+const stripHtml=s=>s.replace(/<[^>]+>/g,' ').replace(/\s+/g,' ').trim();
+
+export function extractGoogleTable(rawMd,modelId){
+  const md=String(rawMd??'').replace(/\r\n?/g,'\n');
+  const q=modelId.replace(/^google\//i,'').trim().toLowerCase();
+  const tag='{#'+q+'}',link='[`'+q+'`](/docs/models/';
+  const sections=[];
+  for(const m of md.matchAll(/^## (.+)$/gm)){
+    sections.push({title:m[1],start:m.index});
+  }
+  const hits=[];
+  for(let i=0;i<sections.length;i++){
+    const start=sections[i].start;
+    const afterTitle=md.indexOf('\n',start);
+    const tailAfter=afterTitle<0?'':md.slice(afterTitle+1);
+    const nextAnyHeading=tailAfter.search(/^#{1,2}\s+/m);
+    const end=nextAnyHeading<0?md.length:afterTitle+1+nextAnyHeading;
+    const sec=md.slice(start,end);
+    const ls=sec.split('\n'),h=ls[0].toLowerCase(),intro=ls.slice(0,8).join('\n').toLowerCase();
+    if(h.includes(tag)||intro.includes(link))hits.push(sec);
+  }
+  if(hits.length===0)return {ok:false,reason:'NOT_FOUND'};
+  if(hits.length>1)return {ok:false,reason:'AMBIGUOUS'};
+  const sec=hits[0],k=sec.indexOf('\nStandard\n');
+  if(k<0)return {ok:false,reason:'NO_STANDARD_TABLE'};
+  const tail=sec.slice(k+9);
+  const stopIdx=[
+    ...['\nBatch\n','\nFlex\n','\nPriority\n'].map(x=>tail.indexOf(x)),
+    tail.search(/^#{1,3}\s+/m)
+  ].filter(x=>x>=0);
+  const std=stopIdx.length?tail.slice(0,Math.min(...stopIdx)):tail;
+  const p=std.indexOf('<table'),e=p>=0?std.indexOf('</table>',p):-1;
+  if(p<0||e<0)return {ok:false,reason:'NO_STANDARD_TABLE'};
+  const table=std.slice(p,e+8);
+  // Expand HTML table cells into a logical grid honoring colspan/rowspan and column-header scopes.
+  const parseAttr=(attrs,name)=>{
+    const m=new RegExp('\\b'+name+'\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|(\\S+))','i').exec(attrs);
+    return m?(m[1]??m[2]??m[3]??'').trim():'';
+  };
+  const parseSpan=(attrs,name)=>{
+    const raw=parseAttr(attrs,name);
+    if(!raw)return 1;
+    return /^\d+$/.test(raw)?Number(raw):NaN;
+  };
+  const rawRows=[...table.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)].map(m=>
+    [...m[1].matchAll(/<(t[hd])\b([^>]*)>([\s\S]*?)<\/\1>/gi)].map(c=>({
+      tag:c[1].toLowerCase(),
+      scope:parseAttr(c[2],'scope').toLowerCase(),
+      colspan:parseSpan(c[2],'colspan'),
+      rowspan:parseSpan(c[2],'rowspan'),
+      text:stripHtml(c[3])
+    }))
+  ).filter(r=>r.length);
+  const grid=[];
+  for(let r=0;r<rawRows.length;r++){
+    grid[r]??=[];
+    let c=0;
+    for(const cell of rawRows[r]){
+      while(grid[r][c]!==undefined)c++;
+      const cs=cell.colspan,rs=cell.rowspan;
+      if(!Number.isSafeInteger(cs)||cs<1||cs>20||!Number.isSafeInteger(rs)||rs<1||rs>50||r+rs>rawRows.length)
+        return {ok:false,reason:'INCOMPLETE_STANDARD_TABLE'};
+      for(let dr=0;dr<rs;dr++){
+        grid[r+dr]??=[];
+        for(let dc=0;dc<cs;dc++){
+          if(grid[r+dr][c+dc]!==undefined)return {ok:false,reason:'INCOMPLETE_STANDARD_TABLE'};
+          grid[r+dr][c+dc]={tag:cell.tag,scope:cell.scope,text:cell.text,colspan:cs,rowspan:rs,
+            origin:dr===0&&dc===0,rowOrigin:dr===0,colOrigin:dc===0};
+        }
+      }
+      c+=cs;
+    }
+  }
+  const isDenseRow=(row,width)=>{
+    if(!row||row.length!==width)return false;
+    for(let i=0;i<width;i++)if(row[i]===undefined)return false;
+    return true;
+  };
+  // Bind each data row to its own preceding column-header section and enforce full dense grid consistency.
+  let paidSections=0,inPaidSection=false,activePaidCol=-1,activeWidth=-1;
+  let hasPaidPrice=false,structuralError=false;
+  for(const row of grid){
+    const originCells=row.filter(c=>c&&c.origin);
+    const hasTh=originCells.some(c=>c.tag==='th');
+    const hasExplicitColTh=originCells.some(c=>c.tag==='th'&&(c.scope==='col'||c.scope==='colgroup'));
+    const allThOrEmptyTd=originCells.every(c=>c.tag==='th'?(c.scope!=='row'&&c.scope!=='rowgroup'):c.text==='');
+    const isColumnHeader=row.length>0&&hasTh&&(hasExplicitColTh||allThOrEmptyTd);
+    if(isColumnHeader){
+      // Allow legitimate horizontal colspan on the header row itself, but never vertical rowspan bleeding from an earlier row.
+      if(row.some(c=>c&&!c.rowOrigin)||!isDenseRow(row,row.length)){structuralError=true;break;}
+      inPaidSection=false;activePaidCol=-1;activeWidth=row.length;
+      const matches=[];
+      row.forEach((cell,idx)=>{
+        if(cell&&cell.origin&&cell.tag==='th'&&cell.scope!=='row'&&cell.scope!=='rowgroup'&&
+           /\bpaid\s*tier\b/i.test(cell.text)&&!/\bunpaid\b/i.test(cell.text))
+          matches.push({idx,colspan:cell.colspan});
+      });
+      if(matches.length>1||(matches.length===1&&matches[0].colspan>1)){structuralError=true;break;}
+      if(matches.length===1){
+        paidSections++;
+        if(paidSections>1){structuralError=true;break;}
+        inPaidSection=true;
+        activePaidCol=matches[0].idx;
+      }
+      continue;
+    }
+    if(!inPaidSection)continue;
+    if(!isDenseRow(row,activeWidth)){structuralError=true;break;}
+    const cell=row[activePaidCol];
+    if(!cell||cell.colspan>1){structuralError=true;break;}
+    if(cell.origin&&cell.tag==='td'&&/(?:\$\s*\d|\bfree\b)/i.test(cell.text))hasPaidPrice=true;
+  }
+  if(structuralError||paidSections!==1||!hasPaidPrice)return {ok:false,reason:'INCOMPLETE_STANDARD_TABLE'};
+  return {ok:true,vendor:'gemini',excerpt:sec.split('\n')[0]+'\n'+table.replace(/\n{2,}/g,'\n')};
+}
+
+function splitMarkdownRow(line){
+  const s=line.trim();
+  const cells=[];
+  let cur='',bs=0;
+  for(let i=0;i<s.length;i++){
+    const ch=s[i];
+    if(ch==='\\'){cur+=ch;bs++;continue;}
+    if(ch==='|'&&(bs%2===0)){
+      cells.push(cur.trim());
+      cur='';
+      bs=0;
+      continue;
+    }
+    cur+=ch;
+    bs=0;
+  }
+  cells.push(cur.trim());
+  if(s.startsWith('|'))cells.shift();
+  if(cells.length&&cells[cells.length-1]===''&&s.endsWith('|')){
+    let k=s.length-2,trailBs=0;
+    while(k>=0&&s[k]==='\\'){trailBs++;k--;}
+    if(trailBs%2===0)cells.pop();
+  }
+  return cells;
+}
+
+function isSeparatorRow(cols){
+  return cols.length>0&&cols.every(c=>/^:?-{3,}:?$/.test(c));
+}
+
+function parsePriceTableHeader(headerLine){
+  const hCols=splitMarkdownRow(headerLine).map(c=>c.toLowerCase());
+  if(hCols.length<3||!/^model\b/.test(hCols[0]))return null;
+  const inCols=[],outCols=[];
+  for(let i=1;i<hCols.length;i++){
+    const c=hCols[i];
+    const isCache=/\bcach(?:e[ds]?|ing)\b/.test(c);
+    const hasIn=/\binput\b/.test(c),hasOut=/\boutput\b/.test(c);
+    if(isCache||(hasIn&&hasOut))continue;
+    if(hasIn)inCols.push(i);
+    if(hasOut)outCols.push(i);
+  }
+  if(inCols.length!==1||outCols.length!==1||inCols[0]===outCols[0])return null;
+  return {inCol:inCols[0],outCol:outCols[0],colCount:hCols.length};
+}
+
+export function extractOpenAiRow(rawMd,modelId){
+  const md=String(rawMd??'').replace(/\r\n?/g,'\n');
+  const q=modelId.replace(/^openai\//i,'').trim().toLowerCase();
+  const headingMatch=/^### Standard pricing data[ \t]*$/m.exec(md);
+  if(!headingMatch)return {ok:false,reason:'NO_STANDARD_SECTION'};
+  const a=headingMatch.index,afterHead=a+headingMatch[0].length;
+  // Stop at the next heading of level 1..3 so Batch/Flex/Priority sections are never crossed.
+  const rest=md.slice(afterHead);
+  const nextHeading=rest.search(/^#{1,3}\s+/m);
+  const section=nextHeading<0?md.slice(a):md.slice(a,afterHead+nextHeading);
+  const rule=md.slice(Math.max(0,a-500),a).split('\n').filter(l=>l.includes('Long'));
+  const out=[];
+  let h='',hdr=null,state='none';
+  for(const l of section.split('\n')){
+    if(!l.trim().startsWith('|')){state='none';h='';hdr=null;continue;}
+    const cols=splitMarkdownRow(l);
+    if(state==='none'||(cols.length>=2&&/^model\b/i.test(cols[0]))){
+      hdr=parsePriceTableHeader(l);
+      h=hdr?l:'';
+      state=hdr?'expectSep':'skipTable';
+      continue;
+    }
+    if(state==='expectSep'){
+      if(isSeparatorRow(cols)&&cols.length===hdr.colCount){state='rows';}
+      else{hdr=null;h='';state='skipTable';}
+      continue;
+    }
+    if(state!=='rows'||!hdr)continue;
+    if(isSeparatorRow(cols)){hdr=null;h='';state='skipTable';continue;}
+    if(cols.length!==hdr.colCount)continue;
+    if(cols[0].split('(')[0].trim().toLowerCase()!==q)continue;
+    if(!/\$\s*\d/.test(cols[hdr.inCol])||!/\$\s*\d/.test(cols[hdr.outCol]))continue;
+    out.push(h+'\n'+l);
+  }
+  if(out.length===0)return {ok:false,reason:'NOT_FOUND'};
+  if(out.length>1)return {ok:false,reason:'AMBIGUOUS'};
+  return {ok:true,vendor:'openai',excerpt:[...rule,...out].join('\n')};
+}
+
+function parseTierRange(labelText){
+  const m=/\(([^)]+)\)/.exec(labelText);
+  if(!m)return null;
+  const q=m[1].trim().toLowerCase();
+  const rm=/(<=|>=|≤|≥|<|>)\s*(\d+(?:\.\d+)?)\s*([km])\b/.exec(q);
+  if(!rm)return null;
+  const mult=rm[3]==='m'?1e6:1e3;
+  const threshold=Math.round(Number(rm[2])*mult);
+  if(!Number.isSafeInteger(threshold)||threshold<=0)return null;
+  const op=rm[1];
+  if(op==='<='||op==='≤')return {lo:0,hi:threshold};
+  if(op==='<')return {lo:0,hi:threshold-1};
+  if(op==='>')return {lo:threshold+1,hi:Infinity};
+  if(op==='>='||op==='≥')return {lo:threshold,hi:Infinity};
+  return null;
+}
+
+export function extractAnthropicRows(rawMd,modelId){
+  const md=String(rawMd??'').replace(/\r\n?/g,'\n');
+  const norm=x=>x.toLowerCase().replace(/\[[^\]]*\]\([^)]*\)/g,'').replace(/\([^)]*\)/g,'').replace(/[^a-z0-9]+/g,' ').trim();
+  const q=norm(modelId.replace(/^anthropic\//i,''));
+  const headingMatch=/^## Model pricing[ \t]*$/m.exec(md);
+  if(!headingMatch)return {ok:false,reason:'NO_MODEL_PRICING_SECTION'};
+  const a=headingMatch.index,afterHead=a+headingMatch[0].length;
+  const rest=md.slice(afterHead);
+  const nextHeading=rest.search(/^#{1,2}\s+/m);
+  const ls=(nextHeading<0?md.slice(a):md.slice(a,afterHead+nextHeading)).split('\n');
+  let sawModelHeader=false,sawValidHeader=false;
+  let curH='',hdr=null,state='none';
+  const hits=[];
+  for(const l of ls){
+    if(!l.trim().startsWith('|')){state='none';curH='';hdr=null;continue;}
+    const cols=splitMarkdownRow(l);
+    if(state==='none'||(cols.length>=2&&/^model\b/i.test(cols[0]))){
+      if(cols.length>=2&&/^model\b/i.test(cols[0])){
+        sawModelHeader=true;
+        hdr=parsePriceTableHeader(l);
+        if(hdr){curH=l;state='expectSep';}
+        else{curH='';state='skipTable';}
+      }else{
+        curH='';hdr=null;state='skipTable';
+      }
+      continue;
+    }
+    if(state==='expectSep'){
+      if(isSeparatorRow(cols)&&cols.length===hdr.colCount){sawValidHeader=true;state='rows';}
+      else{hdr=null;curH='';state='skipTable';}
+      continue;
+    }
+    if(state!=='rows'||!hdr)continue;
+    if(isSeparatorRow(cols)){hdr=null;curH='';state='skipTable';continue;}
+    if(cols.length!==hdr.colCount)continue;
+    if(!/\$\s*\d/.test(cols[hdr.inCol])||!/\$\s*\d/.test(cols[hdr.outCol]))continue;
+    if(q.length&&norm(cols[0])===q)hits.push({h:curH,line:l});
+  }
+  if(!sawModelHeader)return {ok:false,reason:'NO_TABLE_HEADER'};
+  if(!sawValidHeader)return {ok:false,reason:'INVALID_TABLE_HEADER'};
+  if(!hits.length)return {ok:false,reason:'NOT_FOUND'};
+  const formatHits=()=>{
+    const out=[];
+    let lastH='';
+    for(const item of hits){
+      if(item.h!==lastH){out.push(item.h);lastH=item.h;}
+      out.push(item.line);
+    }
+    return out;
+  };
+  // Multiple rows are only accepted when their parsed context-window intervals are mutually disjoint.
+  if(hits.length>1){
+    const ranges=hits.map(item=>parseTierRange(item.line.split('|')[1]||''));
+    if(ranges.some(r=>!r))return {ok:false,reason:'AMBIGUOUS',excerpt:formatHits().join('\n')};
+    const sorted=[...ranges].sort((x,y)=>x.lo-y.lo||x.hi-y.hi);
+    for(let i=1;i<sorted.length;i++){
+      if(sorted[i].lo<=sorted[i-1].hi)return {ok:false,reason:'AMBIGUOUS',excerpt:formatHits().join('\n')};
+    }
+  }
+  return {ok:true,vendor:'anthropic',excerpt:[...formatHits(),...ls.filter(l=>l.startsWith('*<sup>'))].join('\n')};
+}
+
+export async function lookupOfficialDoc(modelId,vendor='auto',endpoints=resolveEndpoints(),cache=new Map()){
+  const clean=sanitizeModelId(modelId);
+  const resolved=vendor==='auto'?inferVendor(clean):vendor;
+  if(!['openai','anthropic','gemini'].includes(resolved))
+    return {ok:false,vendor:resolved||null,reason:'UNSUPPORTED_VENDOR'};
+  const urlMap={openai:endpoints.openaiMd,anthropic:endpoints.anthropicMd,gemini:endpoints.googleMd};
+  const url=urlMap[resolved];
+  let md=cache.get(url);
+  if(md===undefined){
+    md=await fetchMarkdown(url);
+    cache.set(url,md);
+  }
+  const res=resolved==='gemini'?extractGoogleTable(md,clean):
+    resolved==='openai'?extractOpenAiRow(md,clean):extractAnthropicRows(md,clean);
+  return {...res,vendor:resolved,url};
+}
+
+function toPer1M(v){
+  // OpenRouter prices are USD per token; exact decimal shift by +6 -> USD per 1M.
+  // Reject positive prices below 1e-18 USD/token (1e-12 USD/1M) or exceeding 24 fractional digits.
+  const d=parseExactDecimal(v,{maxFracDigits:MAX_RATE_DECIMALS,shiftExp:6,minPositiveExp:-12});
+  return d?decimalToJsonRate(d):null;
+}
+
+function parseOptionalPer1M(obj,key){
+  if(!Object.hasOwn(obj,key)||obj[key]===undefined)return {present:false,value:null};
+  if(obj[key]===null)return {present:true,explicitNull:true,value:null};
+  const r=toPer1M(obj[key]);
+  if(r===null)return {present:true,invalid:true};
+  return {present:true,value:r};
+}
+
+function parseOpenRouterEntry(m,url){
+  const p=m?.pricing;
+  if(!plainObject(p))return {ok:false,reason:'NO_PRICING',id:m?.id,url};
+  if(!Object.hasOwn(p,'prompt')||!Object.hasOwn(p,'completion')||p.prompt==null||p.completion==null)
+    return {ok:false,reason:'NO_PRICING',id:m.id,url};
+  const u=toPer1M(p.prompt),o=toPer1M(p.completion);
+  if(u===null||o===null)return {ok:false,reason:'DYNAMIC_OR_INVALID_PRICING',id:m.id,url};
+  const rRes=parseOptionalPer1M(p,'input_cache_read');
+  const wRes=parseOptionalPer1M(p,'input_cache_write');
+  if(rRes.invalid||wRes.invalid)return {ok:false,reason:'INVALID_CACHE_PRICING',id:m.id,url};
+  const r=rRes.value,w=wRes.value;
+  const rule={rates:[u,r,w,o]};
+  const overridesRaw=[];
+  let unsupportedOverride=false;
+  const condKeys=['min_prompt_tokens','utc_start','utc_end','utc_days'];
+  const priceKeys=['prompt','input_cache_read','input_cache_write','completion'];
+  if(p.overrides!==undefined&&p.overrides!==null){
+    if(!Array.isArray(p.overrides))return {ok:false,reason:'UNSUPPORTED_OVERRIDE',source:'openrouter',url,matchedId:m.id};
+    const pureLong=[],thresholds=[];
+    let globalUnsupported=false;
+    for(const ov of p.overrides){
+      if(!plainObject(ov)){globalUnsupported=true;unsupportedOverride=true;continue;}
+      const cleanOv={};
+      let invalidPrice=false;
+      for(const [k,v] of Object.entries(ov)){
+        if(condKeys.includes(k)){
+          cleanOv[k]=k==='min_prompt_tokens'?unwrapJsonNumber(v):v;
+        }else if(priceKeys.includes(k)){
+          if(v===undefined)continue;
+          if(v===null){
+            if(k==='prompt'||k==='completion')invalidPrice=true;
+            else cleanOv[k]=null; // Explicit null for cache column disables inheritance.
+            continue;
+          }
+          const conv=toPer1M(v);
+          if(conv===null)invalidPrice=true;
+          else cleanOv[k]=conv;
+        }
+      }
+      overridesRaw.push(cleanOv);
+      const minRaw=ov.min_prompt_tokens;
+      const minVal=unwrapJsonNumber(minRaw);
+      const minSrc=minRaw&&typeof minRaw==='object'&&RAW_DEC in minRaw?minRaw[RAW_DEC]:null;
+      const hasValidMin=Number.isSafeInteger(minVal)&&minVal>=0&&(minSrc===null||/^\d+$/.test(minSrc));
+      if(hasValidMin)thresholds.push(minVal);
+      const hasTime=ov.utc_start!=null||ov.utc_end!=null||ov.utc_days!=null;
+      const unknownCond=Object.keys(ov).some(k=>!condKeys.includes(k)&&!priceKeys.includes(k));
+      if(invalidPrice||hasTime||unknownCond||!hasValidMin){
+        unsupportedOverride=true;
+        if(!hasValidMin)globalUnsupported=true;
+        continue;
+      }
+      const lu=Object.hasOwn(cleanOv,'prompt')?cleanOv.prompt:u;
+      const lr=Object.hasOwn(cleanOv,'input_cache_read')?cleanOv.input_cache_read:r;
+      const lw=Object.hasOwn(cleanOv,'input_cache_write')?cleanOv.input_cache_write:w;
+      const lo=Object.hasOwn(cleanOv,'completion')?cleanOv.completion:o;
+      pureLong.push({above:minVal,long:[lu,lr,lw,lo]});
+    }
+    if(globalUnsupported)return {ok:false,reason:'UNSUPPORTED_OVERRIDE',source:'openrouter',url,matchedId:m.id,overridesUsdPer1M:overridesRaw};
+    if(pureLong.length===1&&!unsupportedOverride){
+      rule.above=pureLong[0].above;
+      rule.long=pureLong[0].long;
+    }else if(thresholds.length>=1){
+      // Multiple, conditional, or invalid-field long tiers: fail closed above the lowest threshold.
+      rule.above=Math.min(...thresholds);
+      rule.long=null;
+    }
+  }
+  return {
+    ok:true,
+    source:'openrouter',
+    url,
+    matchedId:m.id,
+    rule,
+    overridesUsdPer1M:overridesRaw.length?overridesRaw:undefined,
+    expirationDate:m.expiration_date??null,
+    unsupportedOverride
+  };
+}
+
+function matchOpenRouter(data,modelId){
+  const q=modelId.toLowerCase();
+  const exact=data.filter(x=>typeof x?.id==='string'&&x.id.toLowerCase()===q);
+  if(exact.length===1)return {hit:exact[0]};
+  if(exact.length>1)return {error:'AMBIGUOUS'};
+  if(q.includes('/'))return {error:'NOT_FOUND',candidates:openRouterCandidates(data,q)};
+  const vendor=inferVendor(q);
+  const prefixMap={openai:'openai/',anthropic:'anthropic/',gemini:'google/'};
+  const prefix=vendor?prefixMap[vendor]:null;
+  if(prefix){
+    const direct=data.filter(x=>typeof x?.id==='string'&&x.id.toLowerCase()===prefix+q);
+    if(direct.length===1)return {hit:direct[0]};
+    if(vendor==='anthropic'){
+      const dotted=q.replace(/(\d)-(\d)/g,'$1.$2');
+      if(dotted!==q){
+        const alt=data.filter(x=>typeof x?.id==='string'&&x.id.toLowerCase()===prefix+dotted);
+        if(alt.length===1)return {hit:alt[0]};
+      }
+    }
+    // Known primary vendor: never cross-match another provider's suffix.
+    return {error:'NOT_FOUND',candidates:openRouterCandidates(data,q)};
+  }
+  const suffix=data.filter(x=>typeof x?.id==='string'&&x.id.toLowerCase().endsWith('/'+q));
+  if(suffix.length===1)return {hit:suffix[0]};
+  if(suffix.length>1)return {error:'AMBIGUOUS',candidates:suffix.map(x=>x.id).slice(0,12)};
+  return {error:'NOT_FOUND',candidates:openRouterCandidates(data,q)};
+}
+
+function openRouterCandidates(data,q){
+  const n=s=>s.toLowerCase().replace(/[^a-z0-9]+/g,'');
+  const nq=n(q);
+  return data.filter(x=>typeof x?.id==='string'&&(x.id.toLowerCase().includes(q)||n(x.id).includes(nq)))
+    .map(x=>x.id).slice(0,12);
+}
+
+function parseModelsDevRate(v){
+  const d=parseExactDecimal(v,{maxFracDigits:MAX_RATE_DECIMALS,shiftExp:0,minPositiveExp:-18});
+  return d?decimalToJsonRate(d):null;
+}
+
+function parseOptionalModelsDev(obj,key){
+  if(!Object.hasOwn(obj,key)||obj[key]===undefined)return {present:false,value:null};
+  if(obj[key]===null)return {present:true,explicitNull:true,value:null};
+  const r=parseModelsDevRate(obj[key]);
+  if(r===null)return {present:true,invalid:true};
+  return {present:true,value:r};
+}
+
+function parseModelsDevCost(cost,provider,matchedId,url){
+  if(!plainObject(cost)||cost.input==null||cost.output==null)
+    return {ok:false,reason:'NO_PRICING',source:'models-dev',matchedId:provider+'/'+matchedId,url};
+  const u=parseModelsDevRate(cost.input),o=parseModelsDevRate(cost.output);
+  if(u===null||o===null)
+    return {ok:false,reason:'INVALID_PRICING',source:'models-dev',matchedId:provider+'/'+matchedId,url};
+  const rRes=parseOptionalModelsDev(cost,'cache_read');
+  const wRes=parseOptionalModelsDev(cost,'cache_write');
+  if(rRes.invalid||wRes.invalid)
+    return {ok:false,reason:'INVALID_CACHE_PRICING',source:'models-dev',matchedId:provider+'/'+matchedId,url};
+  const r=rRes.value,w=wRes.value;
+  const rule={rates:[u,r,w,o]};
+  if(Object.hasOwn(cost,'context_over_200k')&&cost.context_over_200k!==undefined&&cost.context_over_200k!==null){
+    rule.above=200000;
+    const hi=cost.context_over_200k;
+    if(!plainObject(hi)){
+      rule.long=null;
+    }else{
+      const lu=parseModelsDevRate(hi.input),lo=parseModelsDevRate(hi.output);
+      const lrRes=parseOptionalModelsDev(hi,'cache_read'),lwRes=parseOptionalModelsDev(hi,'cache_write');
+      // Explicit null disables inheritance; only an omitted key inherits the base cache rate.
+      const lr=lrRes.present?lrRes.value:r,lw=lwRes.present?lwRes.value:w;
+      rule.long=(lu!==null&&lo!==null&&!lrRes.invalid&&!lwRes.invalid)?[lu,lr,lw,lo]:null;
+    }
+  }
+  return {ok:true,source:'models-dev',url,matchedId:provider+'/'+matchedId,rule};
+}
+
+function matchModelsDev(catalog,modelId,url){
+  if(!plainObject(catalog))return {ok:false,reason:'INVALID_CATALOG',source:'models-dev',url};
+  const q=modelId.toLowerCase();
+  const slash=q.indexOf('/');
+  if(slash>0){
+    const prov=q.slice(0,slash),id=q.slice(slash+1);
+    const models=catalog[prov]?.models;
+    const key=plainObject(models)&&Object.keys(models).find(k=>k.toLowerCase()===id);
+    if(key)return parseModelsDevCost(models[key]?.cost,prov,key,url);
+    return {ok:false,reason:'NOT_FOUND',source:'models-dev',url};
+  }
+  const vendor=inferVendor(q);
+  const preferred=vendor==='gemini'?'google':vendor;
+  if(preferred){
+    const models=catalog[preferred]?.models;
+    const key=plainObject(models)&&Object.keys(models).find(k=>k.toLowerCase()===q);
+    if(key)return parseModelsDevCost(models[key]?.cost,preferred,key,url);
+    return {ok:false,reason:'NOT_FOUND',source:'models-dev',url};
+  }
+  const hits=[];
+  for(const [prov,entry] of Object.entries(catalog)){
+    const models=entry?.models;
+    if(!plainObject(models))continue;
+    for(const [k,m] of Object.entries(models)){
+      if(k.toLowerCase()===q)hits.push({prov,key:k,res:parseModelsDevCost(m?.cost,prov,k,url)});
+    }
+  }
+  const valid=hits.filter(h=>h.res.ok);
+  if(valid.length===1)return valid[0].res;
+  if(valid.length>1){
+    const sigs=new Set(valid.map(h=>JSON.stringify(h.res.rule)));
+    if(sigs.size===1)return valid[0].res;
+    return {ok:false,reason:'AMBIGUOUS',source:'models-dev',url,candidates:valid.map(h=>h.prov+'/'+h.key).slice(0,12)};
+  }
+  return {ok:false,reason:'NOT_FOUND',source:'models-dev',url};
+}
+
+export async function lookupPublicApi(modelId,api='openrouter',endpoints=resolveEndpoints(),cache=new Map()){
+  const clean=sanitizeModelId(modelId);
+  if(api==='openrouter'){
+    let body=cache.get(endpoints.openrouter);
+    if(body===undefined){
+      body=await fetchJson(endpoints.openrouter);
+      cache.set(endpoints.openrouter,body);
+    }
+    const data=Array.isArray(body?.data)?body.data:[];
+    const m=matchOpenRouter(data,clean);
+    if(!m.hit)return {ok:false,source:'openrouter',url:endpoints.openrouter,reason:m.error,candidates:m.candidates};
+    return parseOpenRouterEntry(m.hit,endpoints.openrouter);
+  }
+  if(api==='models-dev'){
+    let body=cache.get(endpoints.modelsDev);
+    if(body===undefined){
+      body=await fetchJson(endpoints.modelsDev);
+      cache.set(endpoints.modelsDev,body);
+    }
+    return matchModelsDev(body,clean,endpoints.modelsDev);
+  }
+  throw Error('Unsupported API source: '+api);
+}
+
+export async function fetchMissingRates(modelIds,options={}){
+  const endpoints=resolveEndpoints(options.endpoints);
+  const cache=new Map();
+  const apis=options.apis||['openrouter','models-dev'];
+  const fetched={},failures=[];
+  for(const raw of [...new Set(modelIds)]){
+    let clean;
+    try{clean=sanitizeModelId(raw);}catch{failures.push({model:raw,reason:'INVALID_MODEL_ID'});continue;}
+    let found=null;
+    const errors=[];
+    for(const api of apis){
+      try{
+        const res=await lookupPublicApi(clean,api,endpoints,cache);
+        if(res.ok){found=res;break;}
+        errors.push(api+':'+res.reason);
+      }catch(e){
+        errors.push(api+':'+(e.message||'FETCH_ERROR'));
+      }
+    }
+    if(found)fetched[raw]=found;
+    else failures.push({model:raw,reasons:errors});
+  }
+  return {fetched,failures};
+}
+
+const help=`Dual-track model price lookup (official vendor .md docs + free public JSON APIs). Node 24+.
+node scripts/lookup-price.mjs gemini-helium
+node scripts/lookup-price.mjs gpt-6.3-astra --vendor openai --api openrouter
+node scripts/lookup-price.mjs claude-sonnet-5-5 --emit-overlay overlay.json
+  --vendor NAME        openai | anthropic | gemini | auto (default: auto)
+  --api NAME           openrouter | models-dev | both | none (default: openrouter)
+  --official-only      query official vendor .md doc only (no public JSON API)
+  --api-only           query public JSON API only (skip official .md doc)
+  --emit-overlay FILE  write a NEW partial overlay JSON for audit-cost --extra-prices
+                       (API-derived entries are marked provisional until verified against official docs)
+  --pretty / --help    pretty JSON / print this message
+Privacy: sends only sanitized model IDs. Exit 0 if at least one requested track matched, 1 otherwise, 2 invalid args.`;
+
+async function main(){
+  const {values:v,positionals}=parseArgs({allowPositionals:true,options:{
+    vendor:{type:'string',default:'auto'},
+    api:{type:'string',default:'openrouter'},
+    'official-only':{type:'boolean'},
+    'api-only':{type:'boolean'},
+    'emit-overlay':{type:'string'},
+    pretty:{type:'boolean'},
+    help:{type:'boolean',short:'h'}
+  }});
+  if(v.help){console.log(help);return;}
+  if(!positionals.length)throw Error('Provide one or more model IDs');
+  if(v['official-only']&&v['api-only'])throw Error('Choose at most one of --official-only or --api-only');
+  if(!['auto','openai','anthropic','gemini'].includes(v.vendor))throw Error('Invalid --vendor');
+  if(!['openrouter','models-dev','both','none'].includes(v.api))throw Error('Invalid --api');
+  const endpoints=resolveEndpoints();
+  const cache=new Map();
+  const wantOfficial=!v['api-only'];
+  const apis=v['official-only']||v.api==='none'?[]:v.api==='both'?['openrouter','models-dev']:[v.api];
+  const results=[];
+  const overlayModels={};
+  const overlaySources=new Set();
+  for(const raw of positionals){
+    const model=sanitizeModelId(raw);
+    const entry={model};
+    if(wantOfficial){
+      try{entry.official=await lookupOfficialDoc(model,v.vendor,endpoints,cache);}
+      catch(e){entry.official={ok:false,reason:e.message||'FETCH_ERROR'};}
+    }
+    if(apis.length){
+      entry.api={};
+      for(const api of apis){
+        try{entry.api[api]=await lookupPublicApi(model,api,endpoints,cache);}
+        catch(e){entry.api[api]={ok:false,source:api,reason:e.message||'FETCH_ERROR'};}
+      }
+      const chosen=apis.map(a=>entry.api[a]).find(x=>x?.ok);
+      if(chosen){
+        overlayModels[model.toLowerCase()]=[chosen.rule];
+        overlaySources.add(chosen.url);
+      }
+    }
+    entry.ok=Boolean(entry.official?.ok||Object.values(entry.api||{}).some(x=>x?.ok));
+    results.push(entry);
+  }
+  if(v['emit-overlay']){
+    if(!Object.keys(overlayModels).length)throw Error('No structured API rates available to write overlay');
+    const overlay={
+      revision:'provisional-api-'+new Date().toISOString().slice(0,10),
+      provisional:true,
+      sources:[...overlaySources],
+      notes:['Provisional rates fetched from public API. Verify against official vendor pricing.md before formal billing or gate binding.'],
+      models:overlayModels
+    };
+    fs.writeFileSync(path.resolve(v['emit-overlay']),JSON.stringify(overlay,null,2)+'\n',{flag:'wx'});
+  }
+  const ok=results.every(r=>r.ok);
+  console.log(JSON.stringify({ok,results},null,v.pretty?2:0));
+  if(!ok)process.exitCode=1;
+}
+
+if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){
+  main().catch(e=>{console.error('lookup-price: '+e.message+' (see --help)');process.exitCode=2;});
+}

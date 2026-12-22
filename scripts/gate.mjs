@@ -32,7 +32,44 @@ function parseInstant(s){
   const ts=Date.parse(s);
   return Number.isFinite(ts)&&new Date(s.slice(0,10)).toISOString().slice(0,10)===s.slice(0,10)?ts:NaN;
 }
-const fileJSON=p=>JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''));
+const RAW_NUM=Symbol('rawNum');
+const fileJSON=p=>{
+  const text=fs.readFileSync(p,'utf8').replace(/^\uFEFF/,'');
+  return JSON.parse(text,function(k,v,ctx){
+    if(typeof v==='number'&&ctx&&typeof ctx.source==='string'&&this&&typeof this==='object'&&!Array.isArray(this)){
+      (this[RAW_NUM]??=Object.create(null))[k]=ctx.source;
+    }
+    return v;
+  });
+};
+const cardExact=(obj,k)=>obj?.[RAW_NUM]?.[k]??obj[k];
+const validCardDecimal=(obj,k,n)=>{
+  const src=obj?.[RAW_NUM]?.[k];
+  if(src!==undefined){
+    const m=/^(?:(\d+)(?:\.(\d+))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(src);
+    if(!m)return false;
+    const hasNonZero=/[1-9]/.test((m[1]||'')+(m[2]||'')+(m[3]||''));
+    if(hasNonZero&&n===0)return false;
+  }
+  return number(n);
+};
+const EXACT_DEC_RE=/^(?:0|[1-9]\d*)(?:\.\d*[1-9])?$/;
+function roundExactTo10(str){
+  const [whole,frac='']=str.split('.');
+  if(frac.length<=10)return Number(str);
+  const scaled10=BigInt(whole+frac.slice(0,10))+(frac[10]>='5'?1n:0n);
+  const w=scaled10/10000000000n;
+  const f=String(scaled10%10000000000n).padStart(10,'0');
+  return Number(w.toString()+'.'+f);
+}
+function validExactDecimal(s,displayVal){
+  return typeof s==='string'&&EXACT_DEC_RE.test(s)&&s.length<=64&&roundExactTo10(s)===displayVal;
+}
+const exactOf=(obj,k)=>k.endsWith('Usd')?obj[k+'Exact']:obj[k];
+function decimalCompare(a,b){
+  const [x,y]=decimalUnits(a,b);
+  return x<y?-1:x>y?1:0;
+}
 const requireValue=(ok,key)=>{if(!ok)throw Error('Invalid or missing '+key);};
 const levelKeys=['record','verifyEvidence','closeOnly','reportRisks'];
 const reached=(count,limit)=>limit!==undefined&&count>=limit;
@@ -54,11 +91,14 @@ function validatePolicy(p={}){
     for(const [k,n] of Object.entries(p.lookup))
       requireValue(safeInt(n,k==='maxInput'?1:0),'policy.lookup.'+k);
   }
-  if(p.stageMultiplier!==undefined)requireValue(number(p.stageMultiplier)&&p.stageMultiplier>0,'policy.stageMultiplier');
+  if(p.stageMultiplier!==undefined)
+    requireValue(validCardDecimal(p,'stageMultiplier',p.stageMultiplier)&&decimalCompare(cardExact(p,'stageMultiplier'),0)>0,'policy.stageMultiplier');
   if(p.budgetLevels!==undefined){
     checkKeys(p.budgetLevels,levelKeys,'policy.budgetLevels');
-    for(const [k,n] of Object.entries(p.budgetLevels))
-      requireValue(number(n)&&n>0&&n<1,'policy.budgetLevels.'+k);
+    for(const [k,n] of Object.entries(p.budgetLevels)){
+      const raw=cardExact(p.budgetLevels,k);
+      requireValue(validCardDecimal(p.budgetLevels,k,n)&&decimalCompare(raw,0)>0&&decimalCompare(raw,1)<0,'policy.budgetLevels.'+k);
+    }
   }
   return p;
 }
@@ -66,7 +106,7 @@ function validatePolicy(p={}){
 // can exceed a matching cap, and a fixed tolerance can hide a real overrun.
 function decimalUnits(...values){
   const parts=values.map(n=>{
-    const [digits,exponent=0]=String(n).split('e');
+    const [digits,exponent=0]=String(n).toLowerCase().split('e');
     const [whole,fraction='']=digits.split('.');
     return {value:BigInt(whole+fraction),places:fraction.length-Number(exponent)};
   });
@@ -85,33 +125,146 @@ const allowed={
 };
 const actions=Object.keys(allowed);
 const fields=['raw','requests','baseUsd','apiUsd'];
+const additiveIntFields=['requests','uncached','read','write','output','raw','knownThinking','unknownSplit'];
+const additiveFields=[...additiveIntFields,'baseUsd','apiUsd'];
+const kindRe=/^[a-z][a-z0-9_-]{0,31}$/;
+const turnRe=/^[a-z0-9_.:-]{1,128}$/i;
+const validFormats=new Set(['standard','openai','anthropic','gemini']);
+const validPricingSources=new Set(['bundled','customFile','overlay','inlineRate']);
+const validUsageSources=new Set(['nativeRecords','suppliedRecords','mixedRecords']);
+const scopeAllowedKeys=new Set(['stageId','jobId','priceRevision','priceDigest','provisional','timeless','sources','recordSources','options','from','to','turns','groups']);
+const groupAllowedKeys=new Set(['name','role','sources','from','to','turns']);
 const sourceKey=s=>s.kind+':'+s.id;
 const sha256=s=>typeof s==='string'&&/^[a-f0-9]{64}$/i.test(s);
 const jsonDigest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+function validTotals(t){
+  if(!plainObject(t)||t.unpriced!==0)return false;
+  if(!additiveIntFields.every(k=>safeInt(t[k])))return false;
+  if(!number(t.baseUsd)||!number(t.apiUsd))return false;
+  if(!validExactDecimal(t.baseUsdExact,t.baseUsd)||!validExactDecimal(t.apiUsdExact,t.apiUsd))return false;
+  if(t.raw!==t.uncached+t.read+t.write+t.output)return false;
+  if(t.unknownSplit>t.requests||t.knownThinking>t.output)return false;
+  if(t.unknownSplit===0){
+    if(t.thinking!==t.knownThinking||t.visible!==t.output-t.knownThinking)return false;
+  }else if(t.thinking!==null||t.visible!==null)return false;
+  if(t.requests===0&&(t.raw!==0||t.baseUsd!==0||t.apiUsd!==0||t.baseUsdExact!=='0'||t.apiUsdExact!=='0'))return false;
+  if(t.requests>0&&t.raw===0)return false;
+  return true;
+}
+
+function sumsMatch(list,target,keys){
+  for(const k of keys){
+    if(k.endsWith('Usd')){
+      const scaled=decimalUnits(exactOf(target,k),...list.map(item=>exactOf(item,k)));
+      const targetVal=scaled[0],sum=scaled.slice(1).reduce((a,b)=>a+b,0n);
+      if(sum!==targetVal)return false;
+    }else{
+      const sum=list.reduce((n,item)=>n+item[k],0);
+      if(sum!==target[k])return false;
+    }
+  }
+  return true;
+}
+
+function validScope(scope,sourceSet,suppliedKeys){
+  if(!plainObject(scope)||Object.keys(scope).some(k=>!scopeAllowedKeys.has(k))||
+     !Array.isArray(scope.sources)||!scope.sources.length||
+     !label(scope.priceRevision)||!sha256(scope.priceDigest)||
+     scope.provisional!==undefined||scope.timeless!==undefined)return false;
+  if(scope.options!==undefined){
+    if(!plainObject(scope.options))return false;
+    for(const [k,v] of Object.entries(scope.options))if(k!=='dbOnly'||v!==true)return false;
+    if(scope.options.dbOnly===true&&(scope.groups!==undefined||!scope.sources.some(k=>k.startsWith('ag:'))))return false;
+  }
+  if(scope.turns!==undefined){
+    if(!Array.isArray(scope.turns)||!scope.turns.length||scope.turns.some(t=>typeof t!=='string'||!turnRe.test(t)))return false;
+  }
+  if(suppliedKeys.length){
+    if(!plainObject(scope.recordSources))return false;
+    const keys=Object.keys(scope.recordSources).sort();
+    if(JSON.stringify(keys)!==JSON.stringify([...suppliedKeys].sort()))return false;
+    for(const k of keys){
+      const meta=scope.recordSources[k];
+      if(!plainObject(meta)||!validFormats.has(meta.format)||!sha256(meta.pathDigest)||meta.input==='stdin')return false;
+    }
+  }else if(scope.recordSources!==undefined)return false;
+  if(scope.groups!==undefined){
+    if(scope.from!==undefined||scope.to!==undefined||scope.turns!==undefined||!Array.isArray(scope.groups)||!scope.groups.length)return false;
+    const names=new Set();
+    for(const g of scope.groups){
+      if(!plainObject(g)||Object.keys(g).some(k=>!groupAllowedKeys.has(k))||
+         !label(g.name)||names.has(g.name)||!['work','review','coordination'].includes(g.role)||
+         !Array.isArray(g.sources)||!g.sources.length||g.sources.some(k=>!sourceSet.has(k)))return false;
+      names.add(g.name);
+      const start=bound(g.from,-Infinity),end=bound(g.to,Infinity);
+      if(Number.isNaN(start)||Number.isNaN(end)||!(start<end))return false;
+      if(g.turns!==undefined&&(!Array.isArray(g.turns)||!g.turns.length||g.turns.some(t=>typeof t!=='string'||!turnRe.test(t))))return false;
+      if(g.role!=='work'&&(!Number.isFinite(start)||!Number.isFinite(end))&&(!g.turns?.length||g.sources.some(k=>k.startsWith('ag:'))))return false;
+    }
+  }else{
+    const start=bound(scope.from,-Infinity),end=bound(scope.to,Infinity);
+    if(Number.isNaN(start)||Number.isNaN(end)||!(start<end))return false;
+  }
+  return true;
+}
+
 // Reuse the full audit's session rows as per-source meters. No parallel ledger.
 function meters(r){
-  if(r?.ok!==true||r.partial||r.warningCount||r.warnings?.length||r.totals?.unpriced||r.usageSource!=='nativeRecords'||!Array.isArray(r.sessions)||
-     !Array.isArray(r.scope?.sources)||!r.scope.sources.length||!r.priceRevision||
-     r.scope.priceRevision!==r.priceRevision||!sha256(r.scope.priceDigest)||jsonDigest(r.scope)!==r.scopeDigest||
+  if(r?.schemaVersion!=='2'||r?.ok!==true||r.partial||r.warningCount!==0||!Array.isArray(r.warnings)||r.warnings.length||
+     !plainObject(r.pricing)||r.pricing.provisional!==false||!validPricingSources.has(r.pricing.source)||
+     r.pricing.apiLookup!==undefined||r.pricing.fetched!==undefined||
+     !plainObject(r.billing)||r.billing.basis!=='standardListEquivalent'||
+     !validUsageSources.has(r.usageSource)||!validTotals(r.totals)||!Array.isArray(r.sessions)||
+     !plainObject(r.byModel)||!r.priceRevision||
+     r.scope?.priceRevision!==r.priceRevision||jsonDigest(r.scope)!==r.scopeDigest||
      !label(r.meteredThrough))return;
-  const rows=new Map();
-  let last=-Infinity;
+  const rows=new Map(),suppliedKeys=[];
+  let last=-Infinity,hasNative=false,hasSupplied=false;
   for(const s of r.sessions){
-    if(!s||!['ag','codex'].includes(s.kind)||!label(s.id)||s.totals?.unpriced||!fields.every(k=>number(s.totals?.[k]))||
-       !Number.isSafeInteger(s.totals.requests)||!Number.isSafeInteger(s.totals.raw))return;
+    if(!plainObject(s)||typeof s.kind!=='string'||!kindRe.test(s.kind)||!label(s.id)||s.source!==sourceKey(s)||
+       s.timelessRequests!==undefined||!validTotals(s.totals))return;
+    if(s.kind==='ag'||s.kind==='codex')hasNative=true;
+    else{hasSupplied=true;suppliedKeys.push(s.source);}
     if(s.totals.requests){
       const firstTs=parseInstant(s.first),lastTs=parseInstant(s.last);
       if(!(firstTs<=lastTs))return;
       last=Math.max(last,lastTs);
-    }else if(s.first!=null||s.last!=null||fields.some(k=>s.totals[k]))return;
+    }else if(s.first!=null||s.last!=null)return;
     rows.set(sourceKey(s),s);
   }
+  const expectedUsage=hasNative&&hasSupplied?'mixedRecords':hasSupplied?'suppliedRecords':'nativeRecords';
+  if(r.usageSource!==expectedUsage)return;
   if(rows.size!==r.sessions.length||JSON.stringify([...rows.keys()].sort())!==JSON.stringify(r.scope.sources)||
-     last!==parseInstant(r.meteredThrough))return;
-  for(const k of fields){
-    const sum=r.sessions.reduce((n,s)=>n+s.totals[k],0);
-    if(!number(r.totals?.[k])||Math.abs(sum-r.totals[k])>(k.endsWith('Usd')?rows.size*1e-10:0))return;
+     !validScope(r.scope,rows,suppliedKeys)||last!==parseInstant(r.meteredThrough))return;
+  // Verify each metered session's timestamps fall within its declared scope windows.
+  for(const [key,s] of rows){
+    if(s.kind!=='ag'&&s.kind!=='codex'&&(!plainObject(s.meta)||s.meta.format!==r.scope.recordSources[key].format))return;
+    if(!s.totals.requests)continue;
+    const slices=slicesFor(r.scope,key);
+    if(!slices)return;
+    const fTs=parseInstant(s.first),lTs=parseInstant(s.last);
+    if(!slices.some(sl=>fTs>=sl.start&&fTs<sl.end)||!slices.some(sl=>lTs>=sl.start&&lTs<sl.end))return;
+  }
+  if(!sumsMatch(r.sessions.map(s=>s.totals),r.totals,additiveFields))return;
+  const modelTotals=Object.values(r.byModel);
+  if(modelTotals.some(t=>!validTotals(t))||!sumsMatch(modelTotals,r.totals,additiveFields))return;
+  if(r.scope.groups){
+    if(!plainObject(r.ledger)||!Array.isArray(r.ledger.byGroup)||r.ledger.byGroup.length!==r.scope.groups.length)return;
+    const expectedGroups=new Map(r.scope.groups.map(g=>[g.name,g.role]));
+    const seenGroups=new Set();
+    const grpKeys=['requests','uncached','read','write','output','raw','baseUsd','apiUsd'];
+    for(const g of r.ledger.byGroup){
+      if(!plainObject(g)||!label(g.name)||!label(g.role)||seenGroups.has(g.name)||
+         !expectedGroups.has(g.name)||expectedGroups.get(g.name)!==g.role||
+         (g.unpriced!==undefined&&g.unpriced!==0)||
+         !['requests','uncached','read','write','output','raw'].every(k=>safeInt(g[k]))||
+         !number(g.baseUsd)||!number(g.apiUsd)||
+         !validExactDecimal(g.baseUsdExact,g.baseUsd)||!validExactDecimal(g.apiUsdExact,g.apiUsd)||
+         g.raw!==g.uncached+g.read+g.write+g.output)return;
+      seenGroups.add(g.name);
+    }
+    if(seenGroups.size!==expectedGroups.size||!sumsMatch(r.ledger.byGroup,r.totals,grpKeys))return;
   }
   return rows;
 }
@@ -120,20 +273,19 @@ function bound(ts,fallback){
   return parseInstant(ts);
 }
 function slicesFor(scope,key){
-  const idx=key.indexOf(':'),kind=key.slice(0,idx),id=key.slice(idx+1);
   if(Array.isArray(scope.groups)){
     const out=[];
     for(const g of scope.groups){
-      if(!Array.isArray(g?.[kind])||!g[kind].includes(id))continue;
+      if(!Array.isArray(g?.sources)||!g.sources.includes(key))continue;
       const start=bound(g.from,-Infinity),end=bound(g.to,Infinity);
       if(Number.isNaN(start)||Number.isNaN(end)||!(start<end))return null;
-      out.push({start,end,turns:kind==='codex'&&Array.isArray(g.turn)&&g.turn.length?new Set(g.turn):null});
+      out.push({start,end,turns:!key.startsWith('ag:')&&Array.isArray(g.turns)&&g.turns.length?new Set(g.turns):null});
     }
     return out.length?out:null;
   }
   const start=bound(scope.from,-Infinity),end=bound(scope.to,Infinity);
   if(Number.isNaN(start)||Number.isNaN(end)||!(start<end))return null;
-  return [{start,end,turns:kind==='codex'&&Array.isArray(scope.turn)&&scope.turn.length?new Set(scope.turn):null}];
+  return [{start,end,turns:!key.startsWith('ag:')&&Array.isArray(scope.turns)&&scope.turns.length?new Set(scope.turns):null}];
 }
 function intervalsCover(slices,targetStart,targetEnd){
   if(!slices.length||!(targetStart<=targetEnd))return false;
@@ -152,7 +304,11 @@ function intervalsCover(slices,targetStart,targetEnd){
 function scopeCovers(stageScope,stepScope,stepRows){
   if(!stageScope||!stepScope||stageScope.priceDigest!==stepScope.priceDigest)return false;
   for(const [key,row] of stepRows){
-    if(key.startsWith('ag:')&&Boolean(stageScope.dbOnly)!==Boolean(stepScope.dbOnly))return false;
+    if(key.startsWith('ag:')&&Boolean(stageScope.options?.dbOnly)!==Boolean(stepScope.options?.dbOnly))return false;
+    if(!key.startsWith('ag:')&&!key.startsWith('codex:')){
+      const sm=stageScope.recordSources?.[key],jm=stepScope.recordSources?.[key];
+      if(!sm||!jm||sm.format!==jm.format||sm.pathDigest!==jm.pathDigest)return false;
+    }
     const stageSlices=slicesFor(stageScope,key),stepSlices=slicesFor(stepScope,key);
     if(!stageSlices||!stepSlices)return false;
     const first=row.totals.requests?parseInstant(row.first):NaN;
@@ -175,7 +331,7 @@ function scopeCovers(stageScope,stepScope,stepRows){
 function covers(current,prior){
   for(const [id,old] of prior){
     const row=current.get(id);
-    if(!row||fields.some(k=>row.totals[k]<old.totals[k]))return false;
+    if(!row||fields.some(k=>decimalCompare(exactOf(row.totals,k),exactOf(old.totals,k))<0))return false;
     if(old.totals.requests&&(parseInstant(row.first)>parseInstant(old.first)||parseInstant(row.last)<parseInstant(old.last)))return false;
   }
   return true;
@@ -191,9 +347,13 @@ function sameFile(dir,a,b){
 function applyReport(b,key,c,dir,used,reports,watchReports) {
   let report;
   try {report=fileJSON(path.resolve(dir,b.report));}catch{return 'incompleteAudit';}
-  if(report?.ok!==true||report.usageSource!=='nativeRecords'||!report.totals)return 'incompleteAudit';
+  if(report?.schemaVersion!=='2'||report?.ok!==true||!validUsageSources.has(report.usageSource)||
+     !plainObject(report.pricing)||report.pricing.provisional!==false||report.pricing.apiLookup!==undefined||
+     report.pricing.fetched!==undefined||!plainObject(report.billing)||report.billing.basis!=='standardListEquivalent'||
+     report.scope?.provisional!==undefined||report.scope?.timeless!==undefined||!report.totals)return 'incompleteAudit';
+  if(b.reportDigest!==undefined&&jsonDigest(report)!==b.reportDigest)return 'reportTampered';
   const scope=report.scope;
-  if(!scope||scope.stageId!==c.stageId||scope.jobId!==(key==='step'?c.id:null)||
+  if(!scope||scope.stageId!==c.stageId||(scope.jobId??null)!==(key==='step'?c.id:null)||
      !scope.sources?.length||!scope.priceRevision||scope.priceRevision!==report.priceRevision||
      !sha256(scope.priceDigest)||
      report.scopeDigest!==b.scopeDigest||
@@ -202,7 +362,13 @@ function applyReport(b,key,c,dir,used,reports,watchReports) {
   if(!Number.isFinite(last)||!Number.isFinite(next)||next<last)return 'staleCutoff';
   for(const k of fields){
     if(!number(report.totals[k]))return 'incompleteAudit';
-    if(used[k]!=null && (!number(used[k])||report.totals[k]<used[k]))return 'usageRegression';
+    if(k.endsWith('Usd')&&!validExactDecimal(report.totals[k+'Exact'],report.totals[k]))return 'incompleteAudit';
+    if(used[k]!=null){
+      if(!number(Number(used[k])))return 'usageRegression';
+      const regressed=b.previousReport?decimalCompare(report.totals[k],used[k])<0&&decimalCompare(exactOf(report.totals,k),used[k])<0
+        :decimalCompare(exactOf(report.totals,k),used[k])<0;
+      if(regressed)return 'usageRegression';
+    }
   }
   const rows=meters(report);
   if(!rows)return 'incompleteAudit';
@@ -217,7 +383,7 @@ function applyReport(b,key,c,dir,used,reports,watchReports) {
   let previousDigest;
   if(b.baseline===true){
     if(next!==last)return 'staleCutoff';
-    if(fields.some(k=>used[k]>0))return 'sourceHistoryRequired';
+    if(fields.some(k=>used[k]!=null&&decimalCompare(used[k],0)>0))return 'sourceHistoryRequired';
     if(priorFrame&&(!priorFrame.baseline||priorFrame.meteredThrough!==report.meteredThrough))
       return 'sourceHistoryRequired';
   }else{
@@ -227,7 +393,7 @@ function applyReport(b,key,c,dir,used,reports,watchReports) {
     try{previous=fileJSON(path.resolve(dir,b.previousReport));}catch{return 'sourceHistoryRequired';}
     const prior=meters(previous);
     if(!prior||previous.scopeDigest!==b.scopeDigest||parseInstant(previous.meteredThrough)!==last||
-       fields.some(k=>used[k]!=null&&used[k]!==previous.totals[k]))return 'sourceHistoryMismatch';
+       fields.some(k=>used[k]!=null&&decimalCompare(used[k],previous.totals[k])!==0&&decimalCompare(used[k],exactOf(previous.totals,k))!==0))return 'sourceHistoryMismatch';
     if(!covers(rows,prior))return 'sourceRegression';
     // Polling can repeat a pair or skip intermediate reports. A new pair's
     // predecessor must cover the last accepted sample, even at the same cutoff.
@@ -239,18 +405,19 @@ function applyReport(b,key,c,dir,used,reports,watchReports) {
   if(priorFrame&&b.baseline===true&&!repeated)return 'sourceHistoryRequired';
   reports[key]={rows,scope,priceRevision:report.priceRevision,report:b.report,scopeDigest:report.scopeDigest,
     meteredThrough:report.meteredThrough,baseline:b.baseline===true,reportDigest,previousDigest};
-  // Apply all four together only after every comparison. Reservations belong to the caller.
-  for(const k of fields)used[k]=report.totals[k];
+  // Apply exact unrounded report totals to budget comparisons. Reservations belong to the caller.
+  for(const k of fields)used[k]=exactOf(report.totals,k);
 }
 // A report can establish actuals without setting a cap. A cap never implies
 // another dimension or a second budget, and reservations are always separate.
 function budgetInputs(b,key,needsReserve){
-  const keys=['limits','used','reserve','report','scopeDigest','meteredThrough','previousReport','baseline'];
+  const keys=['limits','used','reserve','report','scopeDigest','reportDigest','meteredThrough','previousReport','baseline'];
   if(key==='stage')keys.push('hardLimits');
   checkKeys(b,keys,key);
   const {limits={},used={},reserve={},hardLimits:hard={}}=b;
-  if(['report','previousReport','scopeDigest','meteredThrough','baseline'].some(k=>Object.hasOwn(b,k)))
+  if(['report','previousReport','scopeDigest','reportDigest','meteredThrough','baseline'].some(k=>Object.hasOwn(b,k)))
     requireValue(label(b.report),key+'.report');
+  if(b.reportDigest!==undefined)requireValue(sha256(b.reportDigest),key+'.reportDigest');
   if(b.baseline!==undefined)requireValue(typeof b.baseline==='boolean',key+'.baseline');
   if(b.previousReport!==undefined){
     requireValue(label(b.previousReport),key+'.previousReport');
@@ -259,18 +426,20 @@ function budgetInputs(b,key,needsReserve){
   if(b.limits===undefined)requireValue(label(b.report),key+'.limits or '+key+'.report');
   else requireValue(plainObject(limits)&&Object.keys(limits).length>0,key+'.limits');
   requireValue(plainObject(hard)&&Object.entries(hard).every(
-    ([k,n])=>Object.hasOwn(limits,k)&&number(n)&&n>0),key+'.hardLimits');
+    ([k,n])=>Object.hasOwn(limits,k)&&validCardDecimal(hard,k,n)&&n>0),key+'.hardLimits');
   requireValue(plainObject(used),key+'.used');
-  for(const [k,n] of Object.entries(used))requireValue(label(k)&&number(n),key+'.used.'+k);
+  for(const [k,n] of Object.entries(used))requireValue(label(k)&&validCardDecimal(used,k,n),key+'.used.'+k);
   requireValue(plainObject(reserve),key+'.reserve');
   for(const [k,n] of Object.entries(reserve))
-    requireValue(Object.hasOwn(limits,k)&&number(n),key+'.reserve.'+k);
+    requireValue(Object.hasOwn(limits,k)&&validCardDecimal(reserve,k,n),key+'.reserve.'+k);
   for(const [k,n] of Object.entries(limits)){
-    requireValue(label(k)&&number(n)&&n>0,key+'.limits.'+k);
-    if(!b.report||!fields.includes(k))requireValue(number(used[k]),key+'.used.'+k);
-    if(needsReserve)requireValue(number(reserve[k]),key+'.reserve.'+k);
+    requireValue(label(k)&&validCardDecimal(limits,k,n)&&n>0,key+'.limits.'+k);
+    if(!b.report||!fields.includes(k))requireValue(validCardDecimal(used,k,used[k]),key+'.used.'+k);
+    if(needsReserve)requireValue(validCardDecimal(reserve,k,reserve[k]),key+'.reserve.'+k);
   }
-  return {limits,used:{...used},reserve,hard};
+  const exactUsed={...used};
+  for(const k of Object.keys(used))exactUsed[k]=cardExact(used,k);
+  return {limits,used:exactUsed,reserve,hard};
 }
 function digest(c,dir){
   if(c.batch!==undefined)requireValue(label(c.batch),'batch');
@@ -383,21 +552,24 @@ function evaluate(c,dir,watch){
       const high=watch.used[key]??=new Map();
       for(const [k,n] of Object.entries(used)){
         if(b.report&&fields.includes(k)&&!reports[key])continue; // Already marked for reconciliation.
-        requireValue(!high.has(k)||n>=high.get(k),'decreased '+key+'.used.'+k+' during watch');
+        requireValue(!high.has(k)||decimalCompare(n,high.get(k))>=0,'decreased '+key+'.used.'+k+' during watch');
         high.set(k,n);
       }
     }
     if(b.limits===undefined)continue;
     const levelsForBudget=levels[key]={};
     const multiplier=key==='stage'?(p.stageMultiplier??1):1;
+    const multExact=key==='stage'&&p.stageMultiplier!==undefined?cardExact(p,'stageMultiplier'):1;
     for(const [k,n] of Object.entries(limits)){
       const scaled=n*multiplier;
       requireValue(number(scaled)&&scaled>0,'policy.stageMultiplier for '+k);
       // A failed audit can leave a native meter unknown. Never substitute zero.
       if(used[k]===undefined)continue;
       const cap=Object.hasOwn(hard,k)?hard[k]:undefined;
-      const meter=measureBudget(used[k],reserve[k]??0,n,multiplier,cap);
-      const ratio=used[k]/Math.min(scaled,cap??Infinity);
+      const capExact=Object.hasOwn(hard,k)?cardExact(hard,k):undefined;
+      const resExact=Object.hasOwn(reserve,k)?cardExact(reserve,k):0;
+      const meter=measureBudget(used[k],resExact,cardExact(limits,k),multExact,capExact);
+      const ratio=Number(used[k])/Math.min(scaled,cap??Infinity);
       const rounded=Number(ratio.toFixed(5));
       levelsForBudget[k]=rounded===1&&meter.actual!==meter.ceiling?ratio:rounded;
       if(meter.actual*peak.ceiling>peak.actual*meter.ceiling)peak=meter;
@@ -411,7 +583,7 @@ function evaluate(c,dir,watch){
   for(const key of levelKeys){
     const threshold=p.budgetLevels?.[key];
     if(threshold===undefined)continue;
-    const [unit,mark]=decimalUnits(1,threshold);
+    const [unit,mark]=decimalUnits(1,cardExact(p.budgetLevels,key));
     if(peak.actual*unit>=peak.ceiling*mark)events.push(key);
   }
   if(peak.actual>=peak.ceiling)events.push('freezeDispatch');
@@ -445,10 +617,11 @@ function evaluate(c,dir,watch){
 function checkWatchContract(previous,current){
   for(const k of ['id','stageId','batchId','owner','criterionId','kind'])
     requireValue(previous[k]===current[k],'changed '+k+' during watch');
-  for(const [k,n] of Object.entries(previous.policy?.budgetLevels??{})){
+  for(const [k] of Object.entries(previous.policy?.budgetLevels??{})){
     const next=current.policy?.budgetLevels?.[k];
     requireValue(next!==undefined,'dropped policy.budgetLevels.'+k+' during watch');
-    requireValue(next<=n,'raised policy.budgetLevels.'+k+' during watch');
+    requireValue(decimalCompare(cardExact(current.policy.budgetLevels,k),cardExact(previous.policy.budgetLevels,k))<=0,
+      'raised policy.budgetLevels.'+k+' during watch');
   }
   for(const key of ['step','stage']){
     const req=previous[key];
@@ -456,16 +629,19 @@ function checkWatchContract(previous,current){
     const cur=current[key];
     requireValue(Boolean(cur),'dropped '+key+' budget during watch');
     if(req.report)requireValue(cur.report,'dropped '+key+'.report during watch');
+    if(req.reportDigest)requireValue(cur.reportDigest,'dropped '+key+'.reportDigest during watch');
     for(const field of ['limits','hardLimits']){
-      for(const [k,n] of Object.entries(req[field]??{})){
+      for(const [k] of Object.entries(req[field]??{})){
         const name=key+'.'+field+'.'+k+' during watch';
         requireValue(Object.hasOwn(cur[field]??{},k),'dropped '+name);
-        requireValue(cur[field][k]<=n,'raised '+name);
+        requireValue(decimalCompare(cardExact(cur[field],k),cardExact(req[field],k))<=0,'raised '+name);
       }
     }
-    if(key==='stage'&&req.limits)
-      requireValue((current.policy?.stageMultiplier??1)<=(previous.policy?.stageMultiplier??1),
-        'raised policy.stageMultiplier during watch');
+    if(key==='stage'&&req.limits){
+      const curMult=current.policy?.stageMultiplier!==undefined?cardExact(current.policy,'stageMultiplier'):1;
+      const prevMult=previous.policy?.stageMultiplier!==undefined?cardExact(previous.policy,'stageMultiplier'):1;
+      requireValue(decimalCompare(curMult,prevMult)<=0,'raised policy.stageMultiplier during watch');
+    }
   }
 }
 try{

@@ -4,14 +4,38 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createInterface} from 'node:readline';
 import {once} from 'node:events';
-import {createZstdDecompress} from 'node:zlib';
+import {createZstdDecompress,zstdDecompressSync} from 'node:zlib';
 import {DatabaseSync} from 'node:sqlite';
 
 export const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+export const kindRe = /^[a-z][a-z0-9_-]{0,31}$/;
+export const idRe = /^[a-z0-9][a-z0-9._:/-]{0,127}$/i;
+const turnRe = /^[a-z0-9_.:-]{1,128}$/i;
+const isoTzRe = /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 const integer = n => Number.isSafeInteger(n) && n >= 0;
 const normalizeTurn = v => typeof v==='string'&&uuid.test(v.trim())?v.trim().toLowerCase():undefined;
+const normalizeGenericTurn = v => {
+  if(typeof v!=='string')return undefined;
+  const t=v.trim();
+  if(!turnRe.test(t))return undefined;
+  return uuid.test(t)?t.toLowerCase():t;
+};
 export const names = dir => fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
 const count = (s,k,n=1) => { s[k]=(s[k]||0)+n; };
+
+export function parseTimestamp(v){
+  if(typeof v==='number'){
+    if(!Number.isFinite(v)||v<=0)return NaN;
+    // Truncate downward to millisecond precision, matching Date.parse() on sub-ms ISO strings.
+    const ms=v<1e11?Math.floor(v*1000):Math.floor(v);
+    return Number.isSafeInteger(ms)&&ms>0&&ms<8.64e15?ms:NaN;
+  }
+  if(typeof v!=='string')return NaN;
+  const s=v.trim();
+  if(!isoTzRe.test(s))return NaN;
+  const ts=Date.parse(s);
+  return Number.isFinite(ts)&&new Date(s.slice(0,10)).toISOString().slice(0,10)===s.slice(0,10)?ts:NaN;
+}
 
 export function query(file, fn, warn) {
   if (!fs.existsSync(file)) return false;
@@ -53,19 +77,25 @@ async function readLines(file, visit, warn) {
       try {visit(row,n);}catch(e){failed=e;}
     });
     await once(lines,'close');
-    if(failed)throw failed;
-    const after=fs.statSync(file);
-    if(before.size!==after.size||before.mtimeMs!==after.mtimeMs||before.ino!==after.ino)warn('changedDuringRead:'+path.basename(file));
+    if(!failed){
+      const after=fs.statSync(file);
+      if(before.size!==after.size||before.mtimeMs!==after.mtimeMs||before.ino!==after.ino)warn('changedDuringRead:'+path.basename(file));
+    }
   } catch(e) {warn('read:'+path.basename(file)+':'+n+':'+(e.code||e.name));}
   finally {lines.close();stream.destroy();data.destroy();}
+  // Propagate business errors (e.g. overlappingGroups) consistently with JSON/stdin readers.
+  if(failed)throw failed;
 }
 
 const rolloutId=name=>name.match(/^rollout-.*?([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})(?:_.*)?\.jsonl(?:\.zst)?$/i)?.[1].toLowerCase();
 // Only index filenames and relationship columns. No prompt/title search, no account queries.
 export function inventory(opt, warn) {
   const agRoot=path.resolve(opt.brain,'..'), dbRoot=path.join(agRoot,'conversations');
+  const agRequested=opt.sources.filter(x=>x.kind==='ag').map(x=>x.id);
+  const codexRequested=opt.sources.filter(x=>x.kind==='codex').map(x=>x.id);
   const agNames=new Set(), codexNames=new Set(), edges=[], files=new Map(), indexed=new Map();
-  if(opt.ag.length) {
+  const excluded=new Set(opt.exclude);
+  if(agRequested.length) {
     for(const name of names(opt.brain)) if(uuid.test(name)) agNames.add(name);
     for(const name of names(dbRoot)) if(name.endsWith('.db') && uuid.test(name.slice(0,-3))) agNames.add(name.slice(0,-3));
     if(opt.children) {
@@ -92,7 +122,7 @@ export function inventory(opt, warn) {
       files.get(id).add(file);
     }
   }
-  if(opt.codex.length) {
+  if(codexRequested.length) {
     for(const folder of ['sessions','archived_sessions']) index(path.join(opt.home,folder));
     let edgeIndex=false;
     for(const file of names(opt.home).filter(s=>/^state_\d+\.sqlite$/.test(s))){
@@ -116,24 +146,40 @@ export function inventory(opt, warn) {
     if(opt.children&&!edgeIndex)warn('codexRelationsUnavailable');
   }
   for(const edge of edges) (edge.kind==='ag'?agNames:codexNames).add(edge.id);
-  function select(kind,all) {
+  function select(kind,requested,all) {
     const out=new Map();
-    for(const prefix of opt[kind]){
+    for(const prefix of requested){
       const list=[...all].filter(n=>n.startsWith(prefix));
       if(list.length>1)throw Error('Ambiguous '+kind+' prefix '+prefix+'; supply full UUID');
       const id=list[0]||prefix;
       if(!uuid.test(id)) throw Error('Unknown '+kind+' prefix '+prefix+'; check root and ID');
-      out.set(id,{kind,id,role:'explicit'});
+      out.set(id,{kind,id,role:'explicit',adapter:'native'});
     }
     if(opt.children) for(const id of out.keys()) for(const e of edges)
-      if(e.kind===kind && e.parent===id && !out.has(e.id) && !opt.exclude.includes(e.id))out.set(e.id,e);
+      if(e.kind===kind && e.parent===id && !out.has(e.id) && !excluded.has(kind+':'+e.id))
+        out.set(e.id,{...e,adapter:'native'});
     return [...out.values()];
   }
-  const list=[...select('ag',agNames),...select('codex',codexNames)];
+  const recordMap=new Map();
+  for(const rec of opt.records||[]){
+    const key=rec.kind+':'+rec.id;
+    if(recordMap.has(key))throw Error('Duplicate record source: '+key);
+    recordMap.set(key,{kind:rec.kind,id:rec.id,role:'explicit',adapter:'records',file:rec.path,format:rec.format});
+  }
+  const list=[
+    ...select('ag',agRequested,agNames),
+    ...select('codex',codexRequested,codexNames),
+    ...recordMap.values()
+  ];
+  const seenKeys=new Set();
   for(const s of list) {
-    if(opt.exclude.includes(s.id)) throw Error('Explicit selection also excluded: '+s.id);
+    const key=s.kind+':'+s.id;
+    if(seenKeys.has(key))throw Error('Duplicate source: '+key);
+    seenKeys.add(key);
+    if(excluded.has(key)) throw Error('Explicit selection also excluded: '+key);
+    if(s.adapter==='records')continue;
     if(s.kind==='ag')s.db=path.join(dbRoot,s.id+'.db');
-    else {
+    else if(s.kind==='codex') {
       const matches=files.get(s.id)||new Set();
       s.indexed=indexed.has(s.id);
       for(let p of indexed.get(s.id)||[]){
@@ -201,8 +247,9 @@ function partialConflict(row,target){
     usageFields.some(k=>Object.hasOwn(row.known,k)&&target[k]!=null&&target[k]!==row.known[k])||
     (Object.hasOwn(row.known,'thinking')&&target.output!=null&&row.known.thinking>target.output);
 }
-function valid(r) {
-  return [r.time,r.uncached,r.read,r.write,r.output].every(integer) &&
+function valid(r,allowTimeless=false) {
+  const timeOk=allowTimeless&&r.time===null?true:integer(r.time);
+  return timeOk && [r.uncached,r.read,r.write,r.output].every(integer) &&
     (r.thinking==null||integer(r.thinking)&&r.thinking<=r.output);
 }
 const vector = r => [r.uncached,r.read,r.write,r.output].join(',');
@@ -224,7 +271,7 @@ function mergeModel(row,other,opt) {
 
 // Thread settings and latency are not evidence of the delivered service tier.
 function requestTier(p){
-  const tiers=new Set([p.service_tier,p.serviceTier,p.speed_mode,p.speed,p.usage?.service_tier]
+  const tiers=new Set([p.service_tier,p.serviceTier,p.speed_mode,p.speed,p.usage?.service_tier,p.message?.usage?.service_tier,p.response?.service_tier]
     .filter(v=>typeof v==='string'&&/^[a-z0-9_.-]{1,40}$/i.test(v)&&!/^(unknown|auto)$/i.test(v))
     .map(v=>v.toLowerCase()));
   return tiers.size===1?[...tiers][0]:undefined;
@@ -240,6 +287,7 @@ function mergeTier(row,other,warn){
 export async function readAg(s,opt,warn) {
   const info=s.source={}, local=new Map(), dbRows=[], links=new Map(), seenSteps=new Map();
   const missing=new Map(),times=new Map();
+  const sKey=s.kind+':'+s.id;
   const dir=path.join(opt.brain,s.id,'.system_generated','logs');
   for(const name of ['transcript.jsonl','transcript_full.jsonl']){
     const file=path.join(dir,name);
@@ -274,7 +322,7 @@ export async function readAg(s,opt,warn) {
            Object.hasOwn(known,'thinking')&&Object.hasOwn(known,'output')&&known.thinking>known.output){
           warn('invalidUsage:'+name+':'+line);return;
         }
-        if(time>=opt.start&&time<opt.end&&(!opt.groups||opt.groups.some(g=>g.ag.includes(s.id)&&time>=g.start&&time<g.end))){
+        if(time>=opt.start&&time<opt.end&&(!opt.groups||opt.groups.some(g=>g.sources.includes(sKey)&&time>=g.start&&time<g.end))){
           const row={step,time,model:x.model,tier:requestTier(x),source:name,line,compact:x.type==='CHECKPOINT',known};
           const key=coord(row),prev=missing.get(key);
           if(prev){
@@ -419,7 +467,8 @@ export function joinAg(inputs,opt,emit) {
   }
   function charge(s,r){
     if(r.identity)mergeModel(r,models.get(r.identity),opt);
-    emit(s,r,r.identity?'ag:'+r.identity:'local:'+s.id+':'+agKey(r));
+    const key=r.identity?JSON.stringify(['ag','id',r.identity]):JSON.stringify(['ag','local',s.id,r.step,r.time,r.uncached,r.read,r.write,r.output]);
+    emit(s,r,key);
   }
   for(const {s,local} of inputs)for(const r of local.values())if(!r.dbConflict)charge(s,r);
   for(const {s,local,dbRows,warn} of inputs) {
@@ -505,8 +554,10 @@ export async function readCodex(s,opt,emit,warn) {
           model=p.model||model;
           if(turn!==nextTurn)rootTurn=undefined;
           if(nextTurn&&p.model){
-            if(!contexts.has(nextTurn))contexts.set(nextTurn,new Set());
-            contexts.get(nextTurn).add(opt.modelName(p.model));
+            if(!contexts.has(nextTurn))contexts.set(nextTurn,{identities:new Set(),models:new Set()});
+            const context=contexts.get(nextTurn);
+            context.identities.add(opt.modelName(p.model));
+            context.models.add(p.model);
           }
         }
         rootTurn=p.root_turn_id!=null?nextRoot:(nextTurn===turn?rootTurn:undefined);
@@ -571,8 +622,12 @@ export async function readCodex(s,opt,emit,warn) {
   }
   // An opening compaction can precede the first context in a fresh segment.
   // Use only an unambiguous context of the same Turn, even across rollouts.
-  for(const r of records)if(!r.model&&contexts.get(r.turn)?.size===1){
-    r.model=contexts.get(r.turn).values().next().value;
+  // A normalized identity can itself be an exact price key. Recover the original
+  // spellings so the audit can still distinguish exact and ambiguous evidence.
+  for(const r of records)if(!r.model&&contexts.get(r.turn)?.identities.size===1){
+    const {models}=contexts.get(r.turn);
+    r.model=models.values().next().value;
+    if(models.size>1)r.models=[...models];
     if(r.source==='record')count(info,'turnModelRecovered');
   }
   const unique=new Map(),vectors=new Map();
@@ -602,7 +657,7 @@ export async function readCodex(s,opt,emit,warn) {
     r.compact=compactions.has(r.id);
     const key=vector(r);
     vectors.set(key,(vectors.get(key)||0)+1);
-    emit(s,r,'codex:'+id);
+    emit(s,r,JSON.stringify(['codex','id',id]));
   }
   for(const id of compactions) if(!unique.has(id))warn('missingCompactionUsage');
   for(const r of legacy) {
@@ -613,7 +668,7 @@ export async function readCodex(s,opt,emit,warn) {
       count(info,'unresolvedSnapshots');warn('checkUnmatchedSnapshot:'+r.file+':'+r.line);continue;
     }
     count(info,'estimatedRecords');
-    emit(s,r,'event:'+r.signature);
+    emit(s,r,JSON.stringify(['codex','event',r.signature]));
   }
   if(info.unlinkedCompactions)warn('unlinkedCompactions');
   if(!records.length&&legacy.length)warn('legacyOnly');
@@ -621,11 +676,490 @@ export async function readCodex(s,opt,emit,warn) {
   if(opt.mcp)s.turns=turns;
 }
 
+// Universal record reader supporting explicit standard, openai, anthropic, and gemini usage formats.
+const plainObj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
+const hasOwnAny=(obj,keys)=>plainObj(obj)&&keys.some(k=>Object.hasOwn(obj,k)&&obj[k]!==undefined);
+
+const STANDARD_KEYS=['uncached','read','write','output','thinking','total','total_tokens'];
+const VENDOR_AMBIGUOUS_KEYS=['input_tokens','output_tokens','prompt_tokens','completion_tokens',
+  'cached_input_tokens','cache_write_input_tokens','reasoning_output_tokens',
+  'input_tokens_details','prompt_tokens_details','output_tokens_details','completion_tokens_details',
+  'cache_read_input_tokens','cache_creation_input_tokens','cache_creation',
+  'promptTokenCount','prompt_token_count','candidatesTokenCount','candidates_token_count',
+  'thoughtsTokenCount','thoughts_token_count','cachedContentTokenCount','cached_content_token_count',
+  'cacheWriteTokenCount','cache_write_token_count','toolUsePromptTokenCount','tool_use_prompt_token_count',
+  'totalTokenCount','total_token_count','usageMetadata','usage_metadata'];
+const OPENAI_KEYS=['input_tokens','prompt_tokens','output_tokens','completion_tokens','total_tokens',
+  'cached_input_tokens','cache_write_input_tokens','reasoning_output_tokens',
+  'input_tokens_details','prompt_tokens_details','output_tokens_details','completion_tokens_details'];
+const ANTHROPIC_KEYS=['input_tokens','output_tokens','cache_read_input_tokens','cache_creation_input_tokens','cache_creation'];
+const GEMINI_KEYS=['promptTokenCount','prompt_token_count','candidatesTokenCount','candidates_token_count',
+  'thoughtsTokenCount','thoughts_token_count','totalTokenCount','total_token_count',
+  'cachedContentTokenCount','cached_content_token_count','cacheWriteTokenCount','cache_write_token_count',
+  'toolUsePromptTokenCount','tool_use_prompt_token_count'];
+
+function normalizeRecordId(v){
+  if(typeof v==='string'&&v.trim())return v.trim();
+  if(typeof v==='number'&&Number.isSafeInteger(v)&&v>=0)return String(v);
+  return null;
+}
+
+function uniqueDefined(values,label,at,warn){
+  const vals=values.filter(v=>v!==undefined&&v!==null);
+  if(!vals.length)return {value:undefined};
+  const uniq=[...new Set(vals)];
+  if(uniq.length>1){warn(label+':'+at.file+':'+at.line);return {conflict:true};}
+  return {value:uniq[0]};
+}
+
+function resolveMetadataTime(candidates,at,warn){
+  const times=[];
+  for(const raw of candidates){
+    if(raw===undefined||raw===null)continue;
+    const t=parseTimestamp(raw);
+    if(!Number.isFinite(t)){warn('invalidTimestamp:'+at.file+':'+at.line);return {invalid:true};}
+    times.push(t);
+  }
+  if(!times.length)return {time:null};
+  const uniq=[...new Set(times)];
+  if(uniq.length>1){warn('timestampConflict:'+at.file+':'+at.line);return {invalid:true};}
+  return {time:uniq[0]};
+}
+
+function resolveAliasIdGroup(candidates,at,warn){
+  const ids=[];
+  for(const raw of candidates){
+    if(raw===undefined||raw===null)continue;
+    const id=normalizeRecordId(raw);
+    if(!id){warn('invalidRecordId:'+at.file+':'+at.line);return {invalid:true};}
+    ids.push(id);
+  }
+  if(!ids.length)return {id:null};
+  const uniq=[...new Set(ids)];
+  if(uniq.length>1){warn('recordIdConflict:'+at.file+':'+at.line);return {invalid:true};}
+  return {id:uniq[0]};
+}
+
+function sameNormalizedUsage(a,b){
+  return a.uncached===b.uncached&&a.read===b.read&&a.write===b.write&&a.output===b.output&&a.thinking===b.thinking;
+}
+
+function parseStandardContainer(u,at,warn){
+  if(!hasOwnAny(u,STANDARD_KEYS))return {skip:true};
+  const totalRes=uniqueDefined([u.total,u.total_tokens],'usageFieldConflict',at,warn);
+  if(totalRes.conflict)return {error:true};
+  const row={uncached:u.uncached,read:u.read??0,write:u.write??0,output:u.output,thinking:u.thinking??null};
+  const total=totalRes.value;
+  if(!valid({...row,time:null},true)||(total!==undefined&&(!integer(total)||row.uncached+row.read+row.write+row.output!==total))){
+    warn('invalidUsage:'+at.file+':'+at.line);
+    return {error:true};
+  }
+  if(row.uncached+row.read+row.write+row.output===0){warn('emptyRecordUsage:'+at.file+':'+at.line);return {error:true};}
+  return {row};
+}
+
+function hasMalformedContainer(values,at,warn){
+  for(const v of values){
+    if(v!==undefined&&v!==null&&!plainObj(v)){
+      warn('invalidUsage:'+at.file+':'+at.line);
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractStandard(x,at,warn){
+  if(hasMalformedContainer([x.usage],at,warn))return {error:true};
+  const hasUsageObj=plainObj(x.usage);
+  if(hasOwnAny(x,VENDOR_AMBIGUOUS_KEYS)||(hasUsageObj&&hasOwnAny(x.usage,VENDOR_AMBIGUOUS_KEYS))){
+    warn('ambiguousUsageFormat:'+at.file+':'+at.line);
+    return {error:true};
+  }
+  const containers=[];
+  if(hasUsageObj&&hasOwnAny(x.usage,STANDARD_KEYS))containers.push(x.usage);
+  if(hasOwnAny(x,STANDARD_KEYS))containers.push(x);
+  if(!containers.length)return {skip:true};
+  const parsed=[];
+  for(const c of containers){
+    const res=parseStandardContainer(c,at,warn);
+    if(res.error)return {error:true};
+    if(res.row)parsed.push(res.row);
+  }
+  if(parsed.length>1&&!sameNormalizedUsage(parsed[0],parsed[1])){
+    warn('usageContainerConflict:'+at.file+':'+at.line);
+    return {error:true};
+  }
+  const tm=resolveMetadataTime([x.timestamp,x.created_at,x.created,x.time],at,warn);
+  const reqId=resolveAliasIdGroup([x.requestId,x.request_id],at,warn);
+  const respId=resolveAliasIdGroup([x.response_id,x.responseId,x.id],at,warn);
+  if(tm.invalid||reqId.invalid||respId.invalid)return {error:true};
+  return {row:{...at,...parsed[0],time:tm.time,reqId:reqId.id,respId:respId.id,model:x.model??(hasUsageObj?x.usage.model:undefined)}};
+}
+
+function parseOpenAiContainer(u,at,warn){
+  if(!hasOwnAny(u,OPENAI_KEYS))return {skip:true};
+  for(const dk of ['input_tokens_details','prompt_tokens_details','output_tokens_details','completion_tokens_details']){
+    if(u[dk]!==undefined&&u[dk]!==null&&!plainObj(u[dk])){warn('invalidUsage:'+at.file+':'+at.line);return {error:true};}
+  }
+  const inRes=uniqueDefined([u.input_tokens,u.prompt_tokens],'usageFieldConflict',at,warn);
+  const outRes=uniqueDefined([u.output_tokens,u.completion_tokens],'usageFieldConflict',at,warn);
+  const readRes=uniqueDefined([u.input_tokens_details?.cached_tokens,u.prompt_tokens_details?.cached_tokens,u.cached_input_tokens],'usageFieldConflict',at,warn);
+  const thinkRes=uniqueDefined([u.output_tokens_details?.reasoning_tokens,u.completion_tokens_details?.reasoning_tokens,u.reasoning_output_tokens],'usageFieldConflict',at,warn);
+  if(inRes.conflict||outRes.conflict||readRes.conflict||thinkRes.conflict)return {error:true};
+  const input=inRes.value,output=outRes.value,read=readRes.value??0,write=u.cache_write_input_tokens??0,thinking=thinkRes.value??null;
+  const row={uncached:input-read-write,read,write,output,thinking};
+  if(!integer(input)||!valid({...row,time:null},true)||(u.total_tokens!==undefined&&u.total_tokens!==null&&(!integer(u.total_tokens)||input+output!==u.total_tokens))){
+    warn('invalidUsage:'+at.file+':'+at.line);
+    return {error:true};
+  }
+  if(input===0&&output===0){warn('emptyRecordUsage:'+at.file+':'+at.line);return {error:true};}
+  return {row};
+}
+
+function extractOpenAi(x,at,warn){
+  const body=plainObj(x.response)?x.response:null;
+  if(hasMalformedContainer([x.usage,body?.usage],at,warn))return {error:true};
+  const containers=[];
+  if(body&&plainObj(body.usage)&&hasOwnAny(body.usage,OPENAI_KEYS))containers.push(body.usage);
+  if(plainObj(x.usage)&&hasOwnAny(x.usage,OPENAI_KEYS))containers.push(x.usage);
+  if(hasOwnAny(x,OPENAI_KEYS))containers.push(x);
+  if(!containers.length)return {skip:true};
+  const parsed=[];
+  for(const c of containers){
+    const res=parseOpenAiContainer(c,at,warn);
+    if(res.error)return {error:true};
+    if(res.row)parsed.push(res.row);
+  }
+  if(parsed.slice(1).some(r=>!sameNormalizedUsage(parsed[0],r))){
+    warn('usageContainerConflict:'+at.file+':'+at.line);
+    return {error:true};
+  }
+  const modelRes=uniqueDefined([x.model,body?.model],'modelFieldConflict',at,warn);
+  if(modelRes.conflict)return {error:true};
+  const tm=resolveMetadataTime([x.timestamp,x.created_at,x.created,x.time,body?.timestamp,body?.created_at,body?.created],at,warn);
+  const reqId=resolveAliasIdGroup([x.requestId,x.request_id,body?.requestId,body?.request_id],at,warn);
+  const respId=resolveAliasIdGroup([x.response_id,x.responseId,body?.response_id,body?.responseId,body?.id??x.id],at,warn);
+  if(tm.invalid||reqId.invalid||respId.invalid)return {error:true};
+  return {row:{...at,...parsed[0],time:tm.time,reqId:reqId.id,respId:respId.id,model:modelRes.value}};
+}
+
+function parseAnthropicContainer(u,at,warn){
+  if(!hasOwnAny(u,ANTHROPIC_KEYS))return {skip:true};
+  let write=u.cache_creation_input_tokens;
+  if(u.cache_creation!==undefined&&u.cache_creation!==null){
+    if(!plainObj(u.cache_creation)){warn('invalidUsage:'+at.file+':'+at.line);return {error:true};}
+    const e5=u.cache_creation.ephemeral_5m_input_tokens;
+    const e1h=u.cache_creation.ephemeral_1h_input_tokens;
+    if((e5!==undefined&&!integer(e5))||(e1h!==undefined&&!integer(e1h))){
+      warn('invalidUsage:'+at.file+':'+at.line);return {error:true};
+    }
+    if(e1h>0)warn('anthropic1hCacheWrite:'+at.file+':'+at.line);
+    const detailSum=(e5??0)+(e1h??0);
+    if(e5!==undefined||e1h!==undefined){
+      if(write===undefined||write===null||!integer(write)||write!==detailSum){
+        warn('invalidUsage:'+at.file+':'+at.line);return {error:true};
+      }
+    }
+  }
+  write??=0;
+  const row={uncached:u.input_tokens,read:u.cache_read_input_tokens??0,write,output:u.output_tokens,thinking:null};
+  if(!valid({...row,time:null},true)){warn('invalidUsage:'+at.file+':'+at.line);return {error:true};}
+  if(row.uncached+row.read+row.write+row.output===0){warn('emptyRecordUsage:'+at.file+':'+at.line);return {error:true};}
+  return {row};
+}
+
+function extractAnthropic(x,at,warn){
+  const msg=plainObj(x.message)?x.message:null;
+  if(hasMalformedContainer([x.usage,msg?.usage],at,warn))return {error:true};
+  const containers=[];
+  if(msg&&plainObj(msg.usage)&&hasOwnAny(msg.usage,ANTHROPIC_KEYS))containers.push(msg.usage);
+  if(plainObj(x.usage)&&hasOwnAny(x.usage,ANTHROPIC_KEYS))containers.push(x.usage);
+  if(hasOwnAny(x,ANTHROPIC_KEYS))containers.push(x);
+  if(!containers.length)return {skip:true};
+  const parsed=[];
+  for(const c of containers){
+    const res=parseAnthropicContainer(c,at,warn);
+    if(res.error)return {error:true};
+    if(res.row)parsed.push(res.row);
+  }
+  if(parsed.slice(1).some(r=>!sameNormalizedUsage(parsed[0],r))){
+    warn('usageContainerConflict:'+at.file+':'+at.line);
+    return {error:true};
+  }
+  const modelRes=uniqueDefined([x.model,msg?.model],'modelFieldConflict',at,warn);
+  if(modelRes.conflict)return {error:true};
+  const tm=resolveMetadataTime([x.timestamp,x.created_at,x.created,x.time,msg?.created_at],at,warn);
+  const reqId=resolveAliasIdGroup([x.requestId,x.request_id],at,warn);
+  const respId=resolveAliasIdGroup([x.response_id,x.responseId,msg?.id??x.id],at,warn);
+  if(tm.invalid||reqId.invalid||respId.invalid)return {error:true};
+  return {row:{...at,...parsed[0],time:tm.time,reqId:reqId.id,respId:respId.id,model:modelRes.value}};
+}
+
+function parseGeminiContainer(u,at,warn){
+  if(!hasOwnAny(u,GEMINI_KEYS))return {skip:true};
+  const promptRes=uniqueDefined([u.promptTokenCount,u.prompt_token_count],'usageFieldConflict',at,warn);
+  const toolRes=uniqueDefined([u.toolUsePromptTokenCount,u.tool_use_prompt_token_count],'usageFieldConflict',at,warn);
+  const readRes=uniqueDefined([u.cachedContentTokenCount,u.cached_content_token_count],'usageFieldConflict',at,warn);
+  const writeRes=uniqueDefined([u.cacheWriteTokenCount,u.cache_write_token_count],'usageFieldConflict',at,warn);
+  const candRes=uniqueDefined([u.candidatesTokenCount,u.candidates_token_count],'usageFieldConflict',at,warn);
+  const thoughtRes=uniqueDefined([u.thoughtsTokenCount,u.thoughts_token_count],'usageFieldConflict',at,warn);
+  const totalRes=uniqueDefined([u.totalTokenCount,u.total_token_count],'usageFieldConflict',at,warn);
+  if([promptRes,toolRes,readRes,writeRes,candRes,thoughtRes,totalRes].some(r=>r.conflict))return {error:true};
+  const prompt=promptRes.value,toolUse=toolRes.value??0,read=readRes.value??0,write=writeRes.value??0;
+  const candidates=candRes.value??0,rawThoughts=thoughtRes.value,total=totalRes.value;
+  const thinking=rawThoughts!=null?rawThoughts:(total!=null&&integer(prompt)&&integer(toolUse)&&integer(candidates)&&total===prompt+toolUse+candidates?0:null);
+  const output=candidates+(thinking??0);
+  const promptUncached=prompt-read-write;
+  const row={uncached:promptUncached+toolUse,read,write,output,thinking};
+  if(!integer(prompt)||!integer(toolUse)||!integer(read)||!integer(write)||!integer(candidates)||promptUncached<0||
+     !valid({...row,time:null},true)||(total!==undefined&&total!==null&&(!integer(total)||prompt+toolUse+output!==total))){
+    warn('invalidUsage:'+at.file+':'+at.line);
+    return {error:true};
+  }
+  if(row.uncached+row.read+row.write+row.output===0){warn('emptyRecordUsage:'+at.file+':'+at.line);return {error:true};}
+  return {row};
+}
+
+function extractGemini(x,at,warn){
+  const body=plainObj(x.response)?x.response:null;
+  if(hasMalformedContainer([x.usageMetadata,x.usage_metadata,body?.usageMetadata,body?.usage_metadata],at,warn))return {error:true};
+  const containers=[];
+  for(const cand of [body?.usageMetadata,body?.usage_metadata,x.usageMetadata,x.usage_metadata]){
+    if(plainObj(cand)&&hasOwnAny(cand,GEMINI_KEYS))containers.push(cand);
+  }
+  if(hasOwnAny(x,GEMINI_KEYS))containers.push(x);
+  if(!containers.length)return {skip:true};
+  const parsed=[];
+  for(const c of containers){
+    const res=parseGeminiContainer(c,at,warn);
+    if(res.error)return {error:true};
+    if(res.row)parsed.push(res.row);
+  }
+  if(parsed.slice(1).some(r=>!sameNormalizedUsage(parsed[0],r))){
+    warn('usageContainerConflict:'+at.file+':'+at.line);
+    return {error:true};
+  }
+  const modelRes=uniqueDefined([x.modelVersion,x.model_version,x.model,body?.modelVersion,body?.model_version,body?.model],'modelFieldConflict',at,warn);
+  if(modelRes.conflict)return {error:true};
+  const tm=resolveMetadataTime([x.createTime,x.create_time,x.timestamp,x.created_at,x.created,x.time,body?.createTime,body?.create_time,body?.timestamp],at,warn);
+  const reqId=resolveAliasIdGroup([x.requestId,x.request_id,body?.requestId,body?.request_id],at,warn);
+  const respId=resolveAliasIdGroup([x.responseId,x.response_id,body?.responseId,body?.response_id,body?.id??x.id],at,warn);
+  if(tm.invalid||reqId.invalid||respId.invalid)return {error:true};
+  return {row:{...at,...parsed[0],time:tm.time,reqId:reqId.id,respId:respId.id,model:modelRes.value}};
+}
+
+const formatExtractors={standard:extractStandard,openai:extractOpenAi,anthropic:extractAnthropic,gemini:extractGemini};
+
+export async function readRecords(s,opt,warn){
+  const format=s.format||'standard';
+  const extractor=formatExtractors[format];
+  if(!extractor)throw Error('Unsupported record format: '+format);
+  const labelName=s.file==='-'?'stdin':path.basename(s.file);
+  const info=s.source={format,input:labelName,rows:0};
+  const parsedRows=[];
+  function handleRow(x,line){
+    info.rows++;
+    const rawAccess=x.accessMode??x.access_mode;
+    let accessMode;
+    if(rawAccess!=null){
+      const m=typeof rawAccess==='string'?rawAccess.trim().toLowerCase():'';
+      if(m==='api'||m==='subscription')accessMode=m;
+      else warn('invalidAccessMode:'+labelName+':'+line);
+    }
+    const rawTurn=x.turn??x.turn_id,rawRoot=x.rootTurn??x.root_turn_id;
+    const turn=rawTurn!=null?normalizeGenericTurn(rawTurn):undefined;
+    const rootTurn=rawRoot!=null?normalizeGenericTurn(rawRoot):undefined;
+    const at={
+      line,
+      file:labelName,
+      source:'records',
+      turn,
+      rootTurn,
+      compact:Boolean(x.compact??x.is_compaction??false),
+      tier:requestTier(x),
+      accessMode
+    };
+    const res=extractor(x,at,warn);
+    if(res.skip){count(info,'skippedRows');return;}
+    if(res.error)return;
+    parsedRows.push(res.row);
+  }
+  if(s.file==='-'){
+    const text=(opt.stdinText??'').replace(/^\uFEFF/,'').trim();
+    if(!text){warn('missingUsage');return {s,format,rows:[],warn};}
+    let parsed,okWhole=false;
+    try{parsed=JSON.parse(text);okWhole=true;}catch{}
+    if(okWhole){
+      if(Array.isArray(parsed)){
+        parsed.forEach((item,i)=>{
+          if(!plainObj(item))warn('invalidRow:'+(i+1));
+          else handleRow(item,i+1);
+        });
+      }else if(plainObj(parsed)){
+        handleRow(parsed,1);
+      }else warn('invalidRow:1');
+    }else{
+      let n=0;
+      for(const line of text.split(/\r?\n/)){
+        n++;
+        if(!line.trim())continue;
+        let row;
+        try{row=JSON.parse(line.charCodeAt(0)===0xfeff?line.slice(1):line);}
+        catch{warn('invalidJSON:stdin:'+n);continue;}
+        if(!plainObj(row)){warn('invalidRow:'+n);continue;}
+        handleRow(row,n);
+      }
+    }
+  }else if(!fs.existsSync(s.file)){
+    warn('recordFileMissing:'+labelName);
+    return {s,format,rows:[],warn};
+  }else if(/\.jsonl(?:\.zst)?$/i.test(s.file)){
+    if(s.file.endsWith('.zst'))info.zstd=1;
+    await readLines(s.file,handleRow,warn);
+  }else{
+    const before=fs.statSync(s.file);
+    let raw;
+    try{
+      const buf=fs.readFileSync(s.file);
+      raw=(s.file.endsWith('.zst')?zstdDecompressSync(buf):buf).toString('utf8').replace(/^\uFEFF/,'');
+      if(s.file.endsWith('.zst'))info.zstd=1;
+    }catch(e){warn('read:'+labelName+':0:'+(e.code||e.name));return {s,format,rows:[],warn};}
+    const trimmed=raw.trim();
+    if(trimmed){
+      let parsed,okWhole=false;
+      try{parsed=JSON.parse(trimmed);okWhole=true;}catch{}
+      if(okWhole){
+        if(Array.isArray(parsed)){
+          parsed.forEach((item,i)=>{
+            if(!plainObj(item))warn('invalidRow:'+(i+1));
+            else handleRow(item,i+1);
+          });
+        }else if(plainObj(parsed)){
+          handleRow(parsed,1);
+        }else warn('invalidRow:1');
+      }else{
+        let n=0;
+        for(const line of raw.split(/\r?\n/)){
+          n++;
+          if(!line.trim())continue;
+          let row;
+          try{row=JSON.parse(line.charCodeAt(0)===0xfeff?line.slice(1):line);}
+          catch{warn('invalidJSON:'+labelName+':'+n);continue;}
+          if(!plainObj(row)){warn('invalidRow:'+n);continue;}
+          handleRow(row,n);
+        }
+      }
+    }
+    const after=fs.statSync(s.file);
+    if(before.size!==after.size||before.mtimeMs!==after.mtimeMs||before.ino!==after.ino)warn('changedDuringRead:'+labelName);
+  }
+  if(!parsedRows.length)warn('missingUsage');
+  return {s,format,rows:parsedRows,warn};
+}
+
+// Deduplicate vendor-scoped response/request IDs across files and local IDs within each source
+// BEFORE window/turn filtering, merging partial-identity clusters order-independently and
+// preserving per-owner evidence locations for diagnostics.
+export function joinRecords(recordInputs,opt,emit){
+  const clusters=new Set(),byResp=new Map(),byReq=new Map();
+  let seq=0;
+  function keyFor(format,s,space,id){
+    return format==='openai'||format==='anthropic'||format==='gemini'
+      ?JSON.stringify(['vendor',format,space,id])
+      :JSON.stringify(['records',s.kind,s.id,space,id]);
+  }
+  function mergeRowIntoCluster(target,srcRow,srcWarn,srcRespId,srcReqId){
+    const old=target.r;
+    if(old.time!=null&&srcRow.time!=null&&old.time!==srcRow.time)
+      srcWarn('responseTimeConflict:'+old.file+':'+old.line+'|'+srcRow.file+':'+srcRow.line);
+    mergeModel(old,srcRow,opt);
+    mergeTier(old,srcRow,srcWarn);
+    const idMismatch=(target.respId&&srcRespId&&target.respId!==srcRespId)||
+      (target.reqId&&srcReqId&&target.reqId!==srcReqId);
+    const conflict=idMismatch||old.modelConflict||vector(old)!==vector(srcRow)||
+      (old.thinking!=null&&srcRow.thinking!=null&&old.thinking!==srcRow.thinking)||
+      (old.turn&&srcRow.turn&&old.turn!==srcRow.turn)||
+      (old.rootTurn&&srcRow.rootTurn&&old.rootTurn!==srcRow.rootTurn)||
+      (old.accessMode&&srcRow.accessMode&&old.accessMode!==srcRow.accessMode)||
+      (old.compact!==srcRow.compact);
+    if(conflict)srcWarn('idConflict:'+srcRow.file+':'+srcRow.line);
+    old.time??=srcRow.time;
+    old.thinking??=srcRow.thinking;
+    old.turn??=srcRow.turn;
+    old.rootTurn??=srcRow.rootTurn;
+    old.accessMode??=srcRow.accessMode;
+    return !idMismatch;
+  }
+  for(const {s,format,rows,warn} of recordInputs){
+    const info=s.source;
+    for(const r of rows){
+      const respKey=r.respId?keyFor(format,s,'resp',r.respId):null;
+      const reqKey=r.reqId?keyFor(format,s,'req',r.reqId):null;
+      const cResp=respKey?byResp.get(respKey):null;
+      const cReq=reqKey?byReq.get(reqKey):null;
+      let existing=cResp||cReq;
+      if(cResp&&cReq&&cResp!==cReq){
+        const canMerge=!(cResp.respId&&cReq.respId&&cResp.respId!==cReq.respId)&&
+          !(cResp.reqId&&cReq.reqId&&cResp.reqId!==cReq.reqId);
+        if(!canMerge){
+          warn('idConflict:'+r.file+':'+r.line);
+          cResp.warn('idConflict:'+cResp.r.file+':'+cResp.r.line);
+          continue;
+        }
+        // Merge the two complementary partial-identity clusters in creation order before folding r in.
+        const [target,other]=cResp.order<cReq.order?[cResp,cReq]:[cReq,cResp];
+        mergeRowIntoCluster(target,other.r,other.warn,other.respId,other.reqId);
+        target.r.copies=(target.r.copies||0)+(other.r.copies||0)+1;
+        count(other.owners[0].source,'repeatedRecords');
+        for(const owner of other.owners){
+          if(!target.owners.includes(owner))target.owners.push(owner);
+          const curLoc=target.ownerLocs.get(owner),otherLoc=other.ownerLocs.get(owner);
+          if(otherLoc&&(!curLoc||otherLoc.line<curLoc.line))target.ownerLocs.set(owner,otherLoc);
+        }
+        if(!target.respId&&other.respId)target.respId=other.respId;
+        if(!target.reqId&&other.reqId)target.reqId=other.reqId;
+        if(other.respKey){target.respKey=other.respKey;byResp.set(other.respKey,target);}
+        if(other.reqKey){target.reqKey=other.reqKey;byReq.set(other.reqKey,target);}
+        if(respKey)target.key=respKey;
+        clusters.delete(other);
+        existing=target;
+      }
+      if(!existing){
+        const order=++seq;
+        const canonicalKey=respKey||reqKey||JSON.stringify(['records',s.kind,s.id,'row',r.line,order]);
+        const c={order,key:canonicalKey,r,owners:[s],ownerLocs:new Map([[s,{file:r.file,line:r.line}]]),warn,respId:r.respId,reqId:r.reqId,respKey,reqKey};
+        clusters.add(c);
+        if(respKey)byResp.set(respKey,c);
+        if(reqKey)byReq.set(reqKey,c);
+        continue;
+      }
+      count(info,'repeatedRecords');
+      existing.r.copies=(existing.r.copies||0)+1;
+      if(!existing.owners.includes(s))existing.owners.push(s);
+      if(!existing.ownerLocs.has(s))existing.ownerLocs.set(s,{file:r.file,line:r.line});
+      mergeRowIntoCluster(existing,r,warn,r.respId,r.reqId);
+      if(!existing.respId&&r.respId){
+        existing.respId=r.respId;
+        if(respKey){existing.respKey=respKey;byResp.set(respKey,existing);existing.key=respKey;}
+      }
+      if(!existing.reqId&&r.reqId){
+        existing.reqId=r.reqId;
+        if(reqKey){existing.reqKey=reqKey;byReq.set(reqKey,existing);}
+      }
+    }
+  }
+  for(const c of clusters){
+    if(c.r.time===null)count(c.owners[0].source,'timelessRecords');
+    emit(c.owners[0],c.r,c.key,c.owners,c.ownerLocs);
+  }
+}
+
 export async function checkBridge(selected,opt,warn){
   async function check(s){
     const info=s.source,turns=s.turns,issues=[];
     const report=x=>issues.push(s.id+':'+x);
     const root=path.join(opt.mcp,s.id), unlinked=new Set();
+    const sKey=s.kind+':'+s.id;
     info.mcpEvents=0;
     const eventFiles=names(root).filter(f=>f.endsWith('.jsonl'));
     info.mcpFiles=eventFiles.length;
@@ -639,10 +1173,10 @@ export async function checkBridge(selected,opt,warn){
         if(x.data?.method!=='thread/tokenUsage/updated')return;
         const p=x.data.params;
         if(p?.threadId!==s.id||!p.tokenUsage?.last)return;
-        if(opt.turn.length&&!opt.turn.includes(p.turnId))return;
+        if(opt.turns.length&&!opt.turns.includes(p.turnId))return;
         const ts=Date.parse(x.ts);
-        if(opt.groups && !opt.groups.some(g=>g.codex.includes(s.id)&&ts>=g.start&&ts<g.end&&
-          (!g.turn.length||g.turn.includes(p.turnId))))return;
+        if(opt.groups && !opt.groups.some(g=>g.sources.includes(sKey)&&ts>=g.start&&ts<g.end&&
+          (!g.turns.length||g.turns.includes(p.turnId))))return;
         if(ts<opt.start||ts>=opt.end)return;
         info.mcpEvents++;
         if(!turns.has(p.turnId))unlinked.add(p.turnId);

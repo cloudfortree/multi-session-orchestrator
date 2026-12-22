@@ -2,9 +2,9 @@
 
 # multi-session-orchestrator
 
-让你的主对话具备更强的监督和调度能力，用更省心的方式操控多 Agent 对话，还能帮你查清用量和浪费。
+让你的主对话具备更强的监督和调度能力，用更省心的方式操控多 Agent 对话，还能帮你查清本机日志或通用记录里的用量和浪费。
 
-这是一个面向 Antigravity 对话、子代理与 Codex 线程的多会话总控技能与本地脚本工具包。主入口 [`SKILL.md`](SKILL.md) 只有 45 行（约 6.5 KB），平时只保留核心调度原则与压缩后首轮恢复门禁，进入具体阶段后再按需翻阅 [`references/`](references/) 下的细则，同时配合 [`scripts/`](scripts/) 下的零依赖 Node.js 24+ 脚本完成会话状态巡检、动作约束检查、交付文件一致性核对和本地离线用量复盘。
+这是一个面向 Antigravity 对话、子代理与 Codex 线程的多会话总控技能与本地脚本工具包，同时提供跨客户端的通用 Token / 美元成本计量与按需查价能力（优先适配 OpenAI、Anthropic、Google Gemini 三家记录格式与价表）。主入口 [`SKILL.md`](SKILL.md) 只有 45 行，平时只保留核心调度原则与压缩后首轮恢复门禁，进入具体阶段后再按需翻阅 [`references/`](references/) 下的细则，同时配合 [`scripts/`](scripts/) 下的零依赖 Node.js 24+ 脚本完成会话状态巡检、动作约束检查、交付文件一致性核对、离线用量复盘与按需查价。
 
 ## 为什么做这个工具
 
@@ -22,7 +22,7 @@
 
 到了[放行](SKILL.md#放行)阶段，执行方先停写并交出交付清单，主对话按[证据冻结](references/review.md#证据冻结)封存批次摘要，再根据[缺陷分级与范围判定](references/review.md#缺陷分级与范围判定)处理评审异议，按实际失效范围安排必要的修复与[回归限额](references/review.md#回归与评审限额)，最后回到组合后的真实用户路径逐项核对并完成[结果签收](references/review.md#结果签收)。
 
-如果你并不需要发起多会话任务，只是想查某个项目、工作区或历史任务用掉了多少 Token 和等效花费，可以直接走[成本复盘](SKILL.md#成本复盘)调用本地计量脚本，不会唤醒任何历史会话。
+如果你并不需要发起多会话任务，只是想查某个项目、工作区或任意通用 API/客户端用量记录花掉了多少 Token 和等效或 API 费用，可以直接走[成本复盘](SKILL.md#成本复盘)调用本地计量脚本，不会唤醒任何历史会话。算账结论会按提问深度动态调整详略，首次交代口径后不再反复复读整段免责套话，并在 API 按量与订阅登录发生切换或混用时显式拆分说明（见[汇报口径](references/cost.md#汇报口径)）。
 
 ## 本地脚本与能力边界
 
@@ -38,19 +38,19 @@
 
 用于在不把整份长日志塞进主对话上下文的前提下，只读查看 Antigravity 会话状态和增量输入（见[回调与巡检](references/supervision.md#回调与巡检)）。`list` 通过本机回环接口（仅限 `127.0.0.1`、`localhost`、`::1`，绕过代理）查询当前运行中或空闲的会话列表；`inspect` 则结合本机回环运行态（传入 `--offline` 时只读本地磁盘，不访问回环服务）与 `transcript.jsonl` 的行号、字节偏移和边界指纹游标，分页读取新增用户输入、标记 `@[...]` 等结构化引用、提取近期活动与错误信号并对常见密钥字段脱敏，默认把单次标准输出控制在 `16000` UTF-8 字节以内。
 
-### `scripts/audit-cost.mjs` 与 `scripts/prices.json`
+### `scripts/audit-cost.mjs`、`scripts/lookup-price.mjs` 与 `scripts/prices.json`
 
-用于离线读取本机原生记录，核算项目或任务级的 Token 构成与等效美元（详见[本地计量](references/cost.md)）。脚本以只读方式打开本地 SQLite 数据库（`?mode=ro` 与 `PRAGMA query_only=ON`），并在内存中解压 `.jsonl.zst` 归档日志：在 Antigravity 侧联合比对 `transcript.jsonl`、`transcript_full.jsonl`、`conversations/<id>.db` 以及 `conversation_summaries.db` 里的父子与分支关系；在 Codex 侧跨日期扫描 `rollout-*.jsonl[.zst]`、`archived_sessions`、`state_*.sqlite` 派生边及可选的 `--mcp` 桥接轮次日志，去重镜像记录的同时保留上下文压缩（`compactions`）和中断、失败前已经发生的真实消耗（见[关联与查漏](references/cost.md#关联与查漏)）。
+用于离线读取本机原生 Antigravity / Codex 记录（`--source <kind>:<id>`）或任意通用用量文件与标准输入（`--records <FILE|->`，显式传 `--format standard | openai | anthropic | gemini`），输出标准化 `schemaVersion: "2"` 的 Token 构成与等效/API 美元报告（详见[通用与本地计量](references/cost.md)）。旧版 `--ag`、`--codex`、`--turn` 参数与旧清单键已移除，统一改为 `<kind>:<id>` 形式的 `sources` 与 `turns`。脚本以只读方式打开本地 SQLite 数据库（`?mode=ro` 与 `PRAGMA query_only=ON`），并在内存中解压 `.jsonl.zst` 归档日志：在 Antigravity 侧联合比对 `transcript.jsonl`、`transcript_full.jsonl`、`conversations/<id>.db` 以及 `conversation_summaries.db` 里的父子与分支关系；在 Codex 侧跨日期扫描 `rollout-*.jsonl[.zst]`、`archived_sessions`、`state_*.sqlite` 派生边及可选的 `--mcp` 桥接轮次日志，去重镜像记录的同时保留上下文压缩（`compactions`）和中断、失败前已经发生的真实消耗（见[关联与查漏](references/cost.md#关联与查漏)）。
 
-没有现成会话清单时，可以先用 `--list-projects`、`--project` 或 `--workspace` 预览[项目候选](references/cost.md#项目候选)，剔除同名项目或共用工作区下的无关分支后再走[一键出数](references/cost.md#一键出数)。核算复杂任务时，支持通过互斥的 `groups` 清单和 Codex `--turn` 参数把正常开发、独立审查与审查协调分开统计（见[审查独立核算](references/cost.md#审查独立核算)），也可以加上 `--cold-threshold N` 找出单笔大额未缓存输入和零缓存命中的冷启动请求。
+没有现成本机会话清单时，可以先用 `--list-projects`、`--project` 或 `--workspace` 预览[项目候选](references/cost.md#项目候选)，剔除无关分支后再走[一键出数](references/cost.md#一键出数)。核算复杂任务时，支持通过互斥的 `groups` 清单（`sources` / `turns`）把正常开发、独立审查与审查协调跨本机与通用记录分开统计（见[审查独立核算](references/cost.md#审查独立核算)），加上 `--cold-threshold N` 定位单笔大额未缓存输入和零缓存冷启动，通过 `--access-mode api | subscription | mixed` 显式标记接入方式（绝不凭套餐名反猜），并在需要对照旧版 UI 面板口径时显式开启 `--panel-comparison`。
 
-随附的 `scripts/prices.json` 当前收录了 **110** 个直接定价型号和 **104** 个别名与数字枚举映射，按未缓存输入、缓存读取、缓存写入和含推理输出四列逐笔计算标准标价等效美元（`baseUsd`）与跨档长上下文 API 等效美元（`apiUsd`，见[统一换算](references/cost.md#统一换算)），也支持用 `--model-factor` 和 `--tier-factor` 并列试算用户[指定倍率](references/cost.md#指定倍率)（不会改动标价和预算对账字段）。遇到缺少可靠单价的型号时，脚本会告警并返回退出码 `1`，同时将整账美元总额留空，不会拿名称相近的型号去猜单价（见[查证费率](references/cost.md#查证费率)，提供免费公开 JSON API 与官方 Markdown 双轨查价及 `--prices` 重跑流程）。需要留意的是，`baseUsd` 和 `apiUsd` 是按公开参考费率折算出来的标准化消耗尺度，用来横向对比任务体量和排查[效率与范围](references/cost.md#效率与范围)上的浪费，并不是厂商订阅实付账单或现金扣款，因此报告中的 `paymentUsd`、`creditsCharged` 和 `quotaPercent` 始终为 `null`（详见[登录与实付](references/cost.md#登录与实付)）。
+随附的 `scripts/prices.json`（版本 `2026-12-20-standard-r2`）收录了 **110** 个直接定价型号和 **104** 个别名与数字枚举映射，覆盖 OpenAI（63）、Anthropic（27）与 Google Gemini（20），可用 `--list-prices [--vendor ...]` 离线速查。脚本基于精确 BigInt 逐笔计算标准标价等效（`baseUsd` / `baseUsdExact`）与跨档长上下文 API 等效（`apiUsd` / `apiUsdExact`，见[统一换算](references/cost.md#统一换算)），也支持用 `--model-factor` 和 `--tier-factor` 并列试算用户[指定倍率](references/cost.md#指定倍率)，并支持 `--extra-prices` 局部覆写、`--rate MODEL=U,R,W,O[@ABOVE:LU,LR,LW,LO]` 行内单价或 `--prices` 替换全表。遇到未登记型号时，`audit-cost.mjs` 默认保持离线（告警并返回退出码 `1`，整账美元置空）；快算场景可显式传入 `--fetch-missing`（仅外发脱敏模型 ID，结果标 `pricing.provisional: true` 且会被 `gate.mjs` 拒作正式绑定），正式补价可运行独立 `scripts/lookup-price.mjs` 一步拉取官方 `.md` 定价表与 OpenRouter / `models.dev` 免费公开 API 并输出覆写草稿（`--emit-overlay`，见[查证费率](references/cost.md#查证费率)）。报告中的 `billing.paymentUsd`、`billing.creditsCharged` 和 `billing.quotaPercent` 始终留空（详见[登录与实付](references/cost.md#登录与实付)）。
 
 ## 与外部统计及协作工具配合
 
 这套工具和 **Cockpit-Tools**、**ccswitch**、**ccusage** 或宿主自带额度面板等软件的统计配合起来会更顺手：平时看实时配额余量、管理服务商配置和切号用这些日常工具更直观；等需要按具体任务把跨端多会话消耗拆开、单算某次独立审查的开销占比，或者核对哪几轮冷启动和返工最费 Token 时，再用 `audit-cost.mjs` 从本机原始日志拉出明细。
 
-在数据边界上，`audit-cost.mjs` 默认不读取 Cockpit-Tools。只有在显式传入 `--check-cockpit`（或用 `--cockpit-dir DIR` 指定目录，默认 `~/.cockpit_tools`）时，脚本才会只读检查它的同步元数据和扫描缓存时间戳，用来判断面板上的数字是不是还落后于最新的本地原生记录（见 [Cockpit 同步滞后](references/cost.md#cockpit-同步滞后)）。报告里的 `cockpit.usedForTotals` 始终为 `false`，外部面板缓存不会参与、补齐或覆盖原生记录算出的总计。此外，如果宿主环境里装有 `antigravity-codex-bridge` 或 `cockpit-account-switcher`，[工具入口](SKILL.md#工具入口)也支持配合它们处理外部 Codex 线程控制与配额耗尽轮换；未安装这两个技能时，本仓库的监督规范与全部本地脚本依然可以独立使用。
+在数据边界上，`audit-cost.mjs` 默认不读取 Cockpit-Tools（未启用时报告也会省略 `diagnostics`）。只有在显式传入 `--check-cockpit`（或用 `--cockpit-dir DIR` 指定目录，默认 `~/.cockpit_tools`）时，脚本才会只读检查它的同步元数据和扫描缓存时间戳，用来判断面板上的数字是不是还落后于最新的本地原生记录（见 [Cockpit 同步滞后](references/cost.md#cockpit-同步滞后)）。报告里的 `diagnostics.cockpit.usedForTotals` 始终为 `false`，外部面板缓存不会参与、补齐或覆盖原生记录算出的总计。此外，如果宿主环境里装有 `antigravity-codex-bridge` 或 `cockpit-account-switcher`，[工具入口](SKILL.md#工具入口)也支持配合它们处理外部 Codex 线程控制与配额耗尽轮换；未安装这两个技能时，本仓库的监督规范与全部本地脚本依然可以独立使用。
 
 ## 安装与本地自检
 
@@ -64,10 +64,11 @@
 
 node scripts/inspect-sessions.mjs --help
 node scripts/audit-cost.mjs --help
+node scripts/lookup-price.mjs --help
 node scripts/gate.mjs --help
 
 node tests/inspect-sessions.test.mjs
-node --test tests/audit-cost.test.mjs tests/gate.test.mjs
+node --test tests/lookup-price.test.mjs tests/audit-cost.test.mjs tests/gate.test.mjs
 ```
 
 如果你想在不碰真实项目的情况下演练或对比主对话的调度判断，可以用 [`tests/supervision-scenarios.md`](tests/supervision-scenarios.md) 里的 8 个典型多会话情境做桌面推演。
@@ -88,14 +89,22 @@ node scripts/inspect-sessions.mjs inspect `
   --since-line 0 --since-byte 0 --tail 6 --offline --pretty
 ```
 
-### 2. 预览项目候选并核算任务用量、审查开销与冷启动
+### 2. 预览项目候选、核算本机或通用记录与按需查价
 
 ```powershell
-# 先预览本机索引中的项目或导出指定项目名的候选会话，确认归属后再写清单
+# 离线查看内置价表覆盖，或按官方 .md + 公开 JSON API 双轨查新型号
+node scripts/audit-cost.mjs --list-prices --vendor openai
+node scripts/lookup-price.mjs gpt-6.3-astra --vendor openai --pretty
+
+# 预览本机索引中的项目或导出候选会话，确认归属后再写清单
 node scripts/audit-cost.mjs --list-projects
 node scripts/audit-cost.mjs --project "my-service" --output ../private/candidates.json
 
-# 按确认后的清单核算用量，标记超过 150k 的未缓存输入与冷启动，并顺带检查 Cockpit 同步滞后
+# 直接核算通用 OpenAI / Anthropic / Gemini 用量记录（离线，或配合 --extra-prices / --rate）
+node scripts/audit-cost.mjs --records ../private/openai-calls.jsonl --format openai --access-mode api --pretty
+node scripts/audit-cost.mjs --records ../private/claude-session.jsonl --format anthropic --pretty
+
+# 按确认后的清单核算本机与通用来源，标记超过 150k 的未缓存输入与冷启动，并检查 Cockpit 滞后
 node scripts/audit-cost.mjs `
   --manifest ../private/scope.json `
   --cold-threshold 150000 `
@@ -104,28 +113,43 @@ node scripts/audit-cost.mjs `
   --pretty
 ```
 
-如果需要把同一个多会话任务里的开发、独立审查轮次与审查协调拆开统计且避免重复计入，可以使用 `groups` 清单：
+如果需要把同一个多会话任务里的开发、独立审查轮次与审查协调跨来源拆开统计且避免重复计入，可以使用统一 `<kind>:<id>` `sources` / `turns` 的 v2 `groups` 清单：
 
 ```json
 {
+  "records": [
+    {
+      "path": "../private/claude-review.jsonl",
+      "format": "anthropic",
+      "kind": "anthropic",
+      "id": "rev-1"
+    }
+  ],
   "groups": [
     {
       "name": "implementation",
       "role": "work",
-      "ag": ["aaaaaaaa-1111-4111-8111-111111111111"],
+      "sources": ["ag:aaaaaaaa-1111-4111-8111-111111111111"],
       "from": "2026-01-01T00:00:00Z",
       "to": "2026-01-01T02:00:00Z"
     },
     {
       "name": "independent-review",
       "role": "review",
-      "codex": ["bbbbbbbb-2222-4222-8222-222222222222"],
-      "turn": ["cccccccc-3333-4333-8333-333333333333"]
+      "sources": ["codex:bbbbbbbb-2222-4222-8222-222222222222"],
+      "turns": ["cccccccc-3333-4333-8333-333333333333"]
+    },
+    {
+      "name": "external-check",
+      "role": "review",
+      "sources": ["anthropic:rev-1"],
+      "from": "2026-01-01T02:00:00Z",
+      "to": "2026-01-01T02:20:00Z"
     },
     {
       "name": "review-coordination",
       "role": "coordination",
-      "ag": ["aaaaaaaa-1111-4111-8111-111111111111"],
+      "sources": ["ag:aaaaaaaa-1111-4111-8111-111111111111"],
       "from": "2026-01-01T02:00:00Z",
       "to": "2026-01-01T02:30:00Z"
     }
@@ -159,18 +183,20 @@ multi-session-orchestrator/
 │   ├── disambiguation.md             # 跨阶段常见消歧参考速查表（载体、状态、验收与计量口径）
 │   ├── supervision.md                # 协调裁决、检查卡字段、预算响应、无进展监督、回调巡检与恢复
 │   ├── review.md                     # 缺陷分级与范围判定、回归与评审限额、证据冻结与结果签收
-│   ├── cost.md                       # 项目候选、原生记录关联查漏、统一换算、Cockpit 滞后与效率分析
+│   ├── cost.md                       # 通用与本地计量、汇报口径、按需查价、统一换算、Cockpit 滞后与效率分析
 │   └── local-defaults.md             # 可选本机模型分层、高成本并发偏好与临时目录模板
 ├── scripts/
-│   ├── gate.mjs                      # 离线编排契约校验：check / seal / watch
+│   ├── gate.mjs                      # 离线编排契约校验：check / seal / watch（schemaVersion "2"）
 │   ├── inspect-sessions.mjs          # Antigravity 会话状态与增量 transcript 只读投影
-│   ├── audit-cost.mjs                # 本机原生记录 Token 用量、等效美元与冷启动离线核算入口
+│   ├── audit-cost.mjs                # 标准化 v2 用量、等效/API 美元与冷启动离线核算入口（本机日志 + 通用记录）
+│   ├── lookup-price.mjs              # 按需双轨模型查价工具（官方 .md 定价表 + OpenRouter / models.dev API）
 │   ├── prices.json                   # 版本化标准参考价表（110 个直接定价型号，104 个别名与枚举映射）
 │   ├── project-candidates.mjs        # audit-cost.mjs 内部调用的项目与工作区候选预览模块
-│   └── read-usage.mjs                # audit-cost.mjs 内部调用的只读 SQLite / JSONL / Zstandard 解析模块
+│   └── read-usage.mjs                # audit-cost.mjs 内部调用的只读 SQLite / JSONL / Zstandard / 通用记录解析模块
 └── tests/
     ├── gate.test.mjs                 # gate.mjs 自动化测试
     ├── audit-cost.test.mjs           # audit-cost.mjs 自动化测试
+    ├── lookup-price.test.mjs         # lookup-price.mjs 离线与本地回环自动化测试
     ├── inspect-sessions.test.mjs     # inspect-sessions.mjs 回环与增量游标自动化测试
     └── supervision-scenarios.md      # 8 个多会话调度判断桌面推演情境与评估依据
 ```

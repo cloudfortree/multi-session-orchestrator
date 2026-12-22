@@ -2,9 +2,9 @@ English | [简体中文](README.zh-CN.md)
 
 # multi-session-orchestrator
 
-Give your primary conversation stronger supervision and scheduling capabilities, so you can run multi-agent sessions with less hands-on effort and check real token usage and waste from local logs.
+Give your primary conversation stronger supervision and scheduling capabilities, so you can run multi-agent sessions with less hands-on effort and audit real token usage and waste from local logs or generic usage records.
 
-This repository packages a 45-line Agent Skill ([`SKILL.md`](SKILL.md)), on-demand reference notes, and zero-dependency Node.js 24+ scripts for coordinating Antigravity conversations, subagents, and Codex threads. Rather than loading a long rulebook into every prompt, `SKILL.md` (~6.5 KB) keeps only the core coordination loop and first-turn compaction recovery gate in context, pulls in specific sections from [`references/`](references/) as a task progresses, and leaves session status projection, rule checks, file consistency hashing, and offline usage accounting to local scripts under [`scripts/`](scripts/).
+This repository packages a 45-line Agent Skill ([`SKILL.md`](SKILL.md)), on-demand reference notes, and zero-dependency Node.js 24+ scripts for coordinating Antigravity conversations, subagents, and Codex threads, as well as standardizing token and USD cost audits across local logs and generic OpenAI, Anthropic, and Google Gemini usage records. Rather than loading a long rulebook into every prompt, `SKILL.md` keeps only the core coordination loop and first-turn compaction recovery gate in context, pulls in specific sections from [`references/`](references/) as a task progresses, and leaves session status projection, rule checks, file consistency hashing, offline usage accounting, and opt-in price lookup to local scripts under [`scripts/`](scripts/).
 
 ## Why This Exists
 
@@ -22,7 +22,7 @@ During execution ([`SKILL.md#运行`](SKILL.md#运行)), the primary conversatio
 
 During sign-off ([`SKILL.md#放行`](SKILL.md#放行)), workers stop writing and hand over a file manifest so the batch can be sealed under [evidence freezing](references/review.md#证据冻结). Review findings are triaged by [severity and stage scope](references/review.md#缺陷分级与范围判定), fixes and re-runs are bounded by what actually became invalidated under [regression and review quotas](references/review.md#回归与评审限额), and final release is checked against the integrated user path under [result sign-off](references/review.md#结果签收).
 
-If you are not running a multi-session task and simply want to check how many tokens and how much equivalent cost a project, workspace, or past task consumed, you can jump straight to [cost review](SKILL.md#成本复盘) and run the local accounting script without waking any past sessions.
+If you are not running a multi-session task and simply want to check how many tokens and how much equivalent or API cost a project, workspace, or generic usage record file consumed, you can jump straight to [cost review](SKILL.md#成本复盘) and run the accounting scripts without waking any past sessions. Cost conclusions adapt detail level to what you asked, avoid repeating boilerplate disclaimers after the first explanation, and explicitly distinguish or split API pay-per-token vs subscription login whenever access modes change or mix (see [reporting guidance](references/cost.md#汇报口径)).
 
 ## Local Scripts and Their Boundaries
 
@@ -38,19 +38,19 @@ Validates orchestration [check cards](references/supervision.md#检查卡) offli
 
 Projects Antigravity conversation states and incremental user inputs in read-only mode so long logs do not flood the primary conversation's context window (see [callbacks and inspection](references/supervision.md#回调与巡检)). `list` queries the local loopback `ConversationService` (`127.0.0.1`, `localhost`, and `::1` only, bypassing proxies) to inspect active or idle conversations. `inspect` combines live loopback state (or pure disk reading when `--offline` is passed) with line, byte-offset, and boundary-fingerprint cursors over `transcript.jsonl`, returning paginated new user inputs, flagging structured `@[...]` references, surfacing recent milestones and error signals, redacting common secret patterns, and keeping stdout within a `16000` UTF-8 byte budget by default.
 
-### `scripts/audit-cost.mjs` and `scripts/prices.json`
+### `scripts/audit-cost.mjs`, `scripts/lookup-price.mjs`, and `scripts/prices.json`
 
-Reconstructs project-level or task-level token breakdowns and equivalent USD offline from local native records (see [local metering](references/cost.md)). The script opens local SQLite databases strictly read-only (`?mode=ro` and `PRAGMA query_only=ON`) and decompresses `.jsonl.zst` archives in memory. On the Antigravity side, it reconciles `transcript.jsonl`, `transcript_full.jsonl`, `conversations/<id>.db`, and parent/branch relationships in `conversation_summaries.db`; on the Codex side, it scans `rollout-*.jsonl[.zst]`, `archived_sessions`, spawn edges in `state_*.sqlite`, and optional `--mcp` bridge turn logs, deduplicating mirrored records while keeping context compactions (`compactions`) and usage incurred before aborts or failures (see [correlation and gap checks](references/cost.md#关联与查漏)).
+Reconstructs standardized (`schemaVersion: "2"`) token breakdowns and equivalent or API USD offline from built-in local Antigravity / Codex records (`--source <kind>:<id>`) or any supplied usage file / stdin (`--records <FILE|->` with explicit `--format standard | openai | anthropic | gemini`; see [universal and local metering](references/cost.md)). Legacy `--ag`, `--codex`, `--turn` flags and legacy `ag / codex / turn` manifest keys have been removed in favor of unified `<kind>:<id>` `sources` and `turns`. Local SQLite databases are opened strictly read-only (`?mode=ro` and `PRAGMA query_only=ON`) and `.jsonl.zst` archives are decompressed in memory. On the Antigravity side, it reconciles `transcript.jsonl`, `transcript_full.jsonl`, `conversations/<id>.db`, and parent/branch relationships in `conversation_summaries.db`; on the Codex side, it scans `rollout-*.jsonl[.zst]`, `archived_sessions`, spawn edges in `state_*.sqlite`, and optional `--mcp` bridge turn logs, deduplicating mirrored records while keeping context compactions (`compactions`) and usage incurred before aborts or failures (see [correlation and gap checks](references/cost.md#关联与查漏)).
 
-When you do not yet have a list of session IDs, `--list-projects`, `--project`, and `--workspace` preview [project candidates](references/cost.md#项目候选) first so you can rule out unrelated branches that happen to share a project name or folder before running [direct accounting](references/cost.md#一键出数). For multi-role tasks, exclusive `groups` manifests and Codex `--turn` filters separate implementation work, independent reviews, and review coordination without double-counting (see [independent review accounting](references/cost.md#审查独立核算)), and `--cold-threshold N` pinpoints large uncached inputs alongside zero-cache-read cold starts.
+When you do not yet have a list of local session IDs, `--list-projects`, `--project`, and `--workspace` preview [project candidates](references/cost.md#项目候选) first so you can rule out unrelated branches before running [direct accounting](references/cost.md#一键出数). For multi-role tasks, exclusive `groups` manifests (`sources` / `turns`) separate implementation work, independent reviews, and review coordination across native and supplied records without double-counting (see [independent review accounting](references/cost.md#审查独立核算)), `--cold-threshold N` pinpoints large uncached inputs alongside zero-cache-read cold starts, `--access-mode api | subscription | mixed` records explicit billing access mode without guessing from plan names, and `--panel-comparison` opts into legacy UI panel comparison under `diagnostics`.
 
-The bundled `scripts/prices.json` currently covers **110** directly priced models and **104** alias and numeric enum mappings across uncached input, cache read, cache write, and output including reasoning, computing both Standard list-price equivalent (`baseUsd`) and per-request long-context API-tier equivalent (`apiUsd`; see [unified conversion](references/cost.md#统一换算)). You can also pass `--model-factor` and `--tier-factor` to run side-by-side comparisons under [custom multipliers](references/cost.md#指定倍率) without modifying list-price or budget-binding fields. If any model lacks a verified rate, the script emits a warning (exit code `1`) and leaves full-ledger USD totals null rather than guessing from similar model names; see [verifying rates](references/cost.md#查证费率) for the dual-track official Markdown and free public JSON API lookup workflow and `--prices` re-runs. Keep in mind that `baseUsd` and `apiUsd` measure standardized token volume and equivalent cost for comparing tasks and spotting waste across [efficiency and scope](references/cost.md#效率与范围), not vendor subscription bills or actual cash charges; `paymentUsd`, `creditsCharged`, and `quotaPercent` are always left `null` (see [login and actual payment](references/cost.md#登录与实付)).
+The bundled `scripts/prices.json` (`2026-12-20-standard-r2`) covers **110** directly priced models and **104** alias and numeric enum mappings across OpenAI (63), Anthropic (27), and Google Gemini (20)—inspectable offline via `--list-prices [--vendor ...]`. It computes exact BigInt-backed Standard list-price equivalent (`baseUsd` / `baseUsdExact`) and per-request long-context API-tier equivalent (`apiUsd` / `apiUsdExact`; see [unified conversion](references/cost.md#统一换算)), plus optional side-by-side comparisons under `--model-factor` and `--tier-factor` ([custom multipliers](references/cost.md#指定倍率)). You can layer partial overlays via `--extra-prices`, pass inline rates via `--rate MODEL=U,R,W,O[@ABOVE:LU,LR,LW,LO]`, or replace the base table via `--prices`. When a model is uncataloged, `audit-cost.mjs` stays offline by default (warning with exit code `1` and leaving full-ledger USD totals `null`); for quick estimates you can opt into `--fetch-missing` (sends sanitized model IDs only, marks `pricing.provisional: true`, and is rejected by `gate.mjs` for formal bindings), or run standalone `scripts/lookup-price.mjs` to fetch official `.md` pricing docs alongside OpenRouter / `models.dev` JSON APIs and emit an overlay draft (`--emit-overlay`; see [verifying rates](references/cost.md#查证费率)). `billing.paymentUsd`, `billing.creditsCharged`, and `billing.quotaPercent` are always left `null` (see [login and actual payment](references/cost.md#登录与实付)).
 
 ## Working Alongside Quota and Usage Trackers
 
 This toolkit pairs naturally with everyday usage and account tools such as **Cockpit-Tools**, **ccswitch**, **ccusage**, or built-in IDE and CLI quota panels. Those tools are convenient for checking live quota balances, managing provider configs, and switching accounts day to day, while `audit-cost.mjs` fills in task-scoped cross-session attribution, independent review breakdowns, and cold-start or retry waste analysis directly from local native logs.
 
-On data boundaries, `audit-cost.mjs` does not read Cockpit-Tools by default. Only when you explicitly pass `--check-cockpit` (or `--cockpit-dir DIR`, defaulting to `~/.cockpit_tools`) does it read sync metadata and scan-cache timestamps in read-only mode to check whether dashboard numbers are lagging behind newer local native records (see [Cockpit sync lag](references/cost.md#cockpit-同步滞后)). `cockpit.usedForTotals` is always `false`, and cached panel figures never enter, backfill, or override totals computed from native records. In hosts where `antigravity-codex-bridge` or `cockpit-account-switcher` are also installed, the [tool entry points](SKILL.md#工具入口) can coordinate external Codex threads and quota-triggered rotation through them, though neither is required to use this skill or run any of the local scripts.
+On data boundaries, `audit-cost.mjs` does not read Cockpit-Tools by default (and omits `diagnostics` when unused). Only when you explicitly pass `--check-cockpit` (or `--cockpit-dir DIR`, defaulting to `~/.cockpit_tools`) does it read sync metadata and scan-cache timestamps in read-only mode to check whether dashboard numbers are lagging behind newer local native records (see [Cockpit sync lag](references/cost.md#cockpit-同步滞后)). `diagnostics.cockpit.usedForTotals` is always `false`, and cached panel figures never enter, backfill, or override totals computed from native records. In hosts where `antigravity-codex-bridge` or `cockpit-account-switcher` are also installed, the [tool entry points](SKILL.md#工具入口) can coordinate external Codex threads and quota-triggered rotation through them, though neither is required to use this skill or run any of the local scripts.
 
 ## Setup, Language Note, and Self-Test
 
@@ -66,10 +66,11 @@ You can run the built-in test suite from the repository root. Tests create and c
 
 node scripts/inspect-sessions.mjs --help
 node scripts/audit-cost.mjs --help
+node scripts/lookup-price.mjs --help
 node scripts/gate.mjs --help
 
 node tests/inspect-sessions.test.mjs
-node --test tests/audit-cost.test.mjs tests/gate.test.mjs
+node --test tests/lookup-price.test.mjs tests/audit-cost.test.mjs tests/gate.test.mjs
 ```
 
 To test or compare orchestration decisions without touching live projects, use the 8 multi-agent tabletop scenarios in [`tests/supervision-scenarios.md`](tests/supervision-scenarios.md).
@@ -90,14 +91,22 @@ node scripts/inspect-sessions.mjs inspect `
   --since-line 0 --since-byte 0 --tail 6 --offline --pretty
 ```
 
-### 2. Preview Project Candidates and Audit Task Usage, Reviews, and Cold Starts
+### 2. Preview Project Candidates, Audit Local or Generic Records, and Look Up New Prices
 
 ```powershell
-# Preview indexed projects or export candidate sessions for a project name before building a manifest
+# Inspect bundled priced models offline, or look up an uncataloged model via official .md + public JSON API
+node scripts/audit-cost.mjs --list-prices --vendor openai
+node scripts/lookup-price.mjs gpt-6.3-astra --vendor openai --pretty
+
+# Preview indexed local projects before building a manifest
 node scripts/audit-cost.mjs --list-projects
 node scripts/audit-cost.mjs --project "my-service" --output ../private/candidates.json
 
-# Audit confirmed sessions, flag uncached inputs over 150k, and check whether Cockpit caches lag behind
+# Audit generic OpenAI / Anthropic / Gemini usage records directly (offline, or with --extra-prices / --rate)
+node scripts/audit-cost.mjs --records ../private/openai-calls.jsonl --format openai --access-mode api --pretty
+node scripts/audit-cost.mjs --records ../private/claude-session.jsonl --format anthropic --pretty
+
+# Audit confirmed local + generic sources, flag uncached inputs over 150k, and check Cockpit sync lag
 node scripts/audit-cost.mjs `
   --manifest ../private/scope.json `
   --cold-threshold 150000 `
@@ -106,28 +115,43 @@ node scripts/audit-cost.mjs `
   --pretty
 ```
 
-To separate implementation work, independent review turns, and review coordination within the same task without double-counting, use a `groups` manifest:
+To separate implementation work, independent review turns, and review coordination within the same task without double-counting, use a v2 `groups` manifest with unified `<kind>:<id>` `sources` and `turns`:
 
 ```json
 {
+  "records": [
+    {
+      "path": "../private/claude-review.jsonl",
+      "format": "anthropic",
+      "kind": "anthropic",
+      "id": "rev-1"
+    }
+  ],
   "groups": [
     {
       "name": "implementation",
       "role": "work",
-      "ag": ["aaaaaaaa-1111-4111-8111-111111111111"],
+      "sources": ["ag:aaaaaaaa-1111-4111-8111-111111111111"],
       "from": "2026-01-01T00:00:00Z",
       "to": "2026-01-01T02:00:00Z"
     },
     {
       "name": "independent-review",
       "role": "review",
-      "codex": ["bbbbbbbb-2222-4222-8222-222222222222"],
-      "turn": ["cccccccc-3333-4333-8333-333333333333"]
+      "sources": ["codex:bbbbbbbb-2222-4222-8222-222222222222"],
+      "turns": ["cccccccc-3333-4333-8333-333333333333"]
+    },
+    {
+      "name": "external-check",
+      "role": "review",
+      "sources": ["anthropic:rev-1"],
+      "from": "2026-01-01T02:00:00Z",
+      "to": "2026-01-01T02:20:00Z"
     },
     {
       "name": "review-coordination",
       "role": "coordination",
-      "ag": ["aaaaaaaa-1111-4111-8111-111111111111"],
+      "sources": ["ag:aaaaaaaa-1111-4111-8111-111111111111"],
       "from": "2026-01-01T02:00:00Z",
       "to": "2026-01-01T02:30:00Z"
     }
@@ -161,18 +185,20 @@ multi-session-orchestrator/
 │   ├── disambiguation.md             # Cross-stage disambiguation quick reference (carriers, states, review, metering)
 │   ├── supervision.md                # Coordination rulings, check cards, budget responses, watch, recovery
 │   ├── review.md                     # Defect severity/scope rules, regression quotas, evidence sealing, sign-off
-│   ├── cost.md                       # Candidate preview, native-log correlation, pricing conversion, Cockpit lag
+│   ├── cost.md                       # Universal & local metering, adaptive reporting, on-demand pricing, Cockpit lag
 │   └── local-defaults.md             # Optional template for local model tiers, concurrency, and temp directories
 ├── scripts/
-│   ├── gate.mjs                      # Offline contract validation: check / seal / watch
+│   ├── gate.mjs                      # Offline contract validation: check / seal / watch (schemaVersion "2")
 │   ├── inspect-sessions.mjs          # Read-only Antigravity session state and incremental transcript projection
-│   ├── audit-cost.mjs                # Offline native-log token, equivalent-USD, and cold-start auditor
+│   ├── audit-cost.mjs                # Standardized v2 token, USD, and cold-start auditor (local logs + generic records)
+│   ├── lookup-price.mjs              # Opt-in dual-track model price lookup (official .md docs + OpenRouter / models.dev APIs)
 │   ├── prices.json                   # Versioned Standard reference rates (110 priced models, 104 aliases/enums)
 │   ├── project-candidates.mjs        # Internal project and workspace candidate preview helper for audit-cost.mjs
-│   └── read-usage.mjs                # Internal read-only SQLite / JSONL / Zstandard reader for audit-cost.mjs
+│   └── read-usage.mjs                # Internal read-only SQLite / JSONL / Zstandard / generic-record reader for audit-cost.mjs
 └── tests/
     ├── gate.test.mjs                 # Automated unit tests for gate.mjs
     ├── audit-cost.test.mjs           # Automated unit tests for audit-cost.mjs
+    ├── lookup-price.test.mjs         # Automated offline/loopback tests for lookup-price.mjs
     ├── inspect-sessions.test.mjs     # Automated loopback and incremental cursor tests for inspect-sessions.mjs
     └── supervision-scenarios.md      # 8 tabletop multi-agent decision scenarios and evaluation criteria
 ```
