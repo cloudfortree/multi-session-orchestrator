@@ -58,7 +58,7 @@ export function query(file, fn, warn) {
   finally { db?.close(); }
 }
 
-async function readLines(file, visit, warn) {
+async function readLines(file, visit, warn, parse=JSON.parse) {
   const before=fs.statSync(file), size=256*1024;
   const stream=fs.createReadStream(file,{highWaterMark:size});
   const data=file.endsWith('.zst')?stream.pipe(createZstdDecompress({chunkSize:size})):stream;
@@ -71,7 +71,7 @@ async function readLines(file, visit, warn) {
       n++;
       if(failed||!line.trim())return;
       let row;
-      try {row=JSON.parse(line.charCodeAt(0)===0xfeff?line.slice(1):line);}
+      try {row=parse(line.charCodeAt(0)===0xfeff?line.slice(1):line);}
       catch {warn('invalidJSON:'+path.basename(file)+':'+n);return;}
       if(!row || typeof row!=='object'||Array.isArray(row)){warn('invalidRow:'+n);return;}
       try {visit(row,n);}catch(e){failed=e;}
@@ -250,6 +250,7 @@ function partialConflict(row,target){
 function valid(r,allowTimeless=false) {
   const timeOk=allowTimeless&&r.time===null?true:integer(r.time);
   return timeOk && [r.uncached,r.read,r.write,r.output].every(integer) &&
+    integer(r.uncached+r.read+r.write+r.output) &&
     (r.thinking==null||integer(r.thinking)&&r.thinking<=r.output);
 }
 const vector = r => [r.uncached,r.read,r.write,r.output].join(',');
@@ -681,22 +682,25 @@ const plainObj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
 const hasOwnAny=(obj,keys)=>plainObj(obj)&&keys.some(k=>Object.hasOwn(obj,k)&&obj[k]!==undefined);
 
 const STANDARD_KEYS=['uncached','read','write','output','thinking','total','total_tokens'];
-const VENDOR_AMBIGUOUS_KEYS=['output_tokens','prompt_tokens','completion_tokens',
-  'cached_input_tokens','cache_write_input_tokens','reasoning_output_tokens',
-  'input_tokens_details','prompt_tokens_details','output_tokens_details','completion_tokens_details',
-  'cache_read_input_tokens','cache_creation_input_tokens','cache_creation',
-  'promptTokenCount','prompt_token_count','candidatesTokenCount','candidates_token_count',
-  'thoughtsTokenCount','thoughts_token_count','cachedContentTokenCount','cached_content_token_count',
-  'cacheWriteTokenCount','cache_write_token_count','toolUsePromptTokenCount','tool_use_prompt_token_count',
-  'totalTokenCount','total_token_count','usageMetadata','usage_metadata'];
 const OPENAI_KEYS=['input_tokens','prompt_tokens','output_tokens','completion_tokens','total_tokens',
-  'cached_input_tokens','cache_write_input_tokens','reasoning_output_tokens',
+  'cached_input_tokens','cache_write_input_tokens','cache_write_tokens','cache_write_tokens_details','reasoning_output_tokens',
   'input_tokens_details','prompt_tokens_details','output_tokens_details','completion_tokens_details'];
 const ANTHROPIC_KEYS=['input_tokens','output_tokens','cache_read_input_tokens','cache_creation_input_tokens','cache_creation'];
 const GEMINI_KEYS=['promptTokenCount','prompt_token_count','candidatesTokenCount','candidates_token_count',
   'thoughtsTokenCount','thoughts_token_count','totalTokenCount','total_token_count',
   'cachedContentTokenCount','cached_content_token_count','cacheWriteTokenCount','cache_write_token_count',
   'toolUsePromptTokenCount','tool_use_prompt_token_count'];
+const GEMINI_INTERACTION_KEYS=['total_tokens','totalTokens','total_input_tokens','totalInputTokens',
+  'total_cached_tokens','totalCachedTokens','total_cache_write_tokens','totalCacheWriteTokens',
+  'total_output_tokens','totalOutputTokens','total_thought_tokens','totalThoughtTokens',
+  'total_tool_use_tokens','totalToolUseTokens'];
+const GEMINI_ANY_KEYS=[...GEMINI_KEYS,...GEMINI_INTERACTION_KEYS];
+const VENDOR_AMBIGUOUS_KEYS=[...new Set([...OPENAI_KEYS,...ANTHROPIC_KEYS,...GEMINI_ANY_KEYS,
+  'usageMetadata','usage_metadata'])].filter(k=>k!=='input_tokens'&&k!=='total_tokens');
+const NOT_GEMINI_KEYS=[...new Set([...OPENAI_KEYS,...ANTHROPIC_KEYS])].filter(k=>k!=='total_tokens');
+const NOT_OPENAI_KEYS=[...GEMINI_ANY_KEYS,...ANTHROPIC_KEYS].filter(k=>!OPENAI_KEYS.includes(k));
+const GEMINI_ONLY_KEYS=GEMINI_ANY_KEYS.filter(k=>k!=='total_tokens');
+const OPENAI_WRITE_KEYS=['cache_write_tokens','cache_write_tokens_details','cache_write_input_tokens'];
 
 function normalizeRecordId(v){
   if(typeof v==='string'&&v.trim())return v.trim();
@@ -791,7 +795,9 @@ function ambiguousStandardUsage(u){
 function extractStandard(x,at,warn){
   if(hasMalformedContainer([x.usage],at,warn))return {error:true};
   const hasUsageObj=plainObj(x.usage);
-  if(ambiguousStandardUsage(x)||(hasUsageObj&&ambiguousStandardUsage(x.usage))){
+  if(ambiguousStandardUsage(x)||(hasUsageObj&&ambiguousStandardUsage(x.usage))||
+     [x.interaction?.usage,x.response?.usage,x.response?.usageMetadata,x.response?.usage_metadata,x.message?.usage]
+       .some(u=>hasOwnAny(u,VENDOR_AMBIGUOUS_KEYS))){
     warn('ambiguousUsageFormat:'+at.file+':'+at.line);
     return {error:true};
   }
@@ -819,51 +825,73 @@ function extractStandard(x,at,warn){
 }
 
 function parseOpenAiContainer(u,at,warn){
-  if(!hasOwnAny(u,OPENAI_KEYS))return {skip:true};
-  for(const dk of ['input_tokens_details','prompt_tokens_details','output_tokens_details','completion_tokens_details']){
-    if(u[dk]!==undefined&&u[dk]!==null&&!plainObj(u[dk])){warn('invalidUsage:'+at.file+':'+at.line);return {error:true};}
-  }
+  const invalid=()=>{warn('invalidUsage:'+at.file+':'+at.line);return {error:true};};
+  const inputs=[u.input_tokens_details,u.prompt_tokens_details];
+  if(hasMalformedContainer([...inputs,u.output_tokens_details,u.completion_tokens_details],at,warn))return {error:true};
   const inRes=uniqueDefined([u.input_tokens,u.prompt_tokens],'usageFieldConflict',at,warn);
   const outRes=uniqueDefined([u.output_tokens,u.completion_tokens],'usageFieldConflict',at,warn);
-  const readRes=uniqueDefined([u.input_tokens_details?.cached_tokens,u.prompt_tokens_details?.cached_tokens,u.cached_input_tokens],'usageFieldConflict',at,warn);
+  const readRes=uniqueDefined([...inputs.map(d=>d?.cached_tokens),u.cached_input_tokens],'usageFieldConflict',at,warn);
   const thinkRes=uniqueDefined([u.output_tokens_details?.reasoning_tokens,u.completion_tokens_details?.reasoning_tokens,u.reasoning_output_tokens],'usageFieldConflict',at,warn);
-  if(inRes.conflict||outRes.conflict||readRes.conflict||thinkRes.conflict)return {error:true};
-  const input=inRes.value,output=outRes.value,read=readRes.value??0,write=u.cache_write_input_tokens??0,thinking=thinkRes.value??null;
-  const row={uncached:input-read-write,read,write,output,thinking};
-  if(!integer(input)||!valid({...row,time:null},true)||(u.total_tokens!==undefined&&u.total_tokens!==null&&(!integer(u.total_tokens)||input+output!==u.total_tokens))){
-    warn('invalidUsage:'+at.file+':'+at.line);
-    return {error:true};
+  const sources=[...inputs,u].filter(Boolean);
+  const writes=sources.map(d=>d.cache_write_tokens).filter(v=>v!==undefined);
+  if(u.cache_write_input_tokens!=null)writes.push(u.cache_write_input_tokens);
+  if(!writes.every(integer))return invalid();
+  const explicit=writes.length>0;
+  const longWrites=[];
+  // Each breakdown is a complete assertion. Never splice two different copies into one TTL sum.
+  for(const source of sources){
+    const d=source.cache_write_tokens_details;
+    if(d===undefined)continue;
+    if(!plainObj(d))return invalid();
+    const {ttl_30m_tokens:short=0,ttl_12h_tokens:long=0,...extra}=d;
+    if(!integer(short)||!integer(long)||!integer(short+long)||
+       !hasOwnAny(d,['ttl_30m_tokens','ttl_12h_tokens'])||
+       Object.keys(extra).some(k=>!explicit||/ttl|tokens?/i.test(k)))return invalid();
+    writes.push(short+long);
+    longWrites.push(long);
   }
+  const writeRes=uniqueDefined(writes,'usageFieldConflict',at,warn);
+  const longRes=uniqueDefined(longWrites,'usageFieldConflict',at,warn);
+  if([inRes,outRes,readRes,thinkRes,writeRes,longRes].some(r=>r.conflict))return {error:true};
+  const input=inRes.value,output=outRes.value,read=readRes.value??0,write=writeRes.value??0,thinking=thinkRes.value??null;
+  if(![input,output,read,write].every(integer))return invalid();
+  const row={uncached:input-read-write,read,write,output,thinking};
+  if(!valid({...row,time:null},true)||(u.total_tokens!=null&&input+output!==u.total_tokens))return invalid();
   if(input===0&&output===0){warn('emptyRecordUsage:'+at.file+':'+at.line);return {error:true};}
-  return {row};
+  return {row,longWrite:longRes.value};
 }
 
 function extractOpenAi(x,at,warn){
   const body=plainObj(x.response)?x.response:null;
   if(hasMalformedContainer([x.usage,body?.usage],at,warn))return {error:true};
-  const containers=[];
-  const wrapped=hasOwnAny(body?.usage,OPENAI_KEYS);
-  if(wrapped)containers.push(body.usage);
-  if(plainObj(x.usage)&&hasOwnAny(x.usage,OPENAI_KEYS))containers.push(x.usage);
-  if(hasOwnAny(x,OPENAI_KEYS))containers.push(x);
+  const candidates=[body?.usage,x.usage,x];
+  if([...candidates,x.interaction?.usage,x.usageMetadata,x.usage_metadata,body?.usageMetadata,body?.usage_metadata]
+    .some(u=>hasOwnAny(u,NOT_OPENAI_KEYS))){
+    warn('ambiguousUsageFormat:'+at.file+':'+at.line);return {error:true};
+  }
+  const containers=candidates.filter(c=>hasOwnAny(c,OPENAI_KEYS));
   if(!containers.length)return {skip:true};
   const parsed=[];
   for(const c of containers){
     const res=parseOpenAiContainer(c,at,warn);
     if(res.error)return {error:true};
-    if(res.row)parsed.push(res.row);
+    parsed.push(res);
   }
-  if(parsed.slice(1).some(r=>!sameNormalizedUsage(parsed[0],r))){
+  const long=uniqueDefined(parsed.map(p=>p.longWrite),'usageContainerConflict',at,warn);
+  if(long.conflict)return {error:true};
+  if(parsed.slice(1).some(p=>!sameNormalizedUsage(parsed[0].row,p.row))){
     warn('usageContainerConflict:'+at.file+':'+at.line);
     return {error:true};
   }
-  const modelRes=uniqueDefined([x.model,body?.model],'modelFieldConflict',at,warn);
+  const modelRes=uniqueDefined([x.model,body?.model,...containers.map(c=>c.model)],'modelFieldConflict',at,warn);
   if(modelRes.conflict)return {error:true};
+  const wrapped=containers.includes(body?.usage);
   const tm=resolveVendorTime(x,wrapped,[body?.created_at,body?.created],[body?.timestamp],at,warn);
   const reqId=resolveAliasIdGroup([x.requestId,x.request_id,body?.requestId,body?.request_id],at,warn);
   const respId=resolveAliasIdGroup([x.response_id,x.responseId,body?.response_id,body?.responseId,body?.id??x.id],at,warn);
   if(tm.invalid||reqId.invalid||respId.invalid)return {error:true};
-  return {row:{...at,...parsed[0],time:tm.time,reqId:reqId.id,respId:respId.id,model:modelRes.value}};
+  if(long.value>0)warn('openai12hCacheWrite:'+at.file+':'+at.line);
+  return {row:{...at,...parsed[0].row,time:tm.time,reqId:reqId.id,respId:respId.id,model:modelRes.value}};
 }
 
 function parseAnthropicContainer(u,at,warn){
@@ -895,6 +923,11 @@ function parseAnthropicContainer(u,at,warn){
 function extractAnthropic(x,at,warn){
   const msg=plainObj(x.message)?x.message:null;
   if(hasMalformedContainer([x.usage,msg?.usage],at,warn))return {error:true};
+  // Keep legacy annotations on explicitly selected Messages records. A foreign write would change the input split.
+  if([msg?.usage,x.usage,x,x.interaction?.usage,x.usageMetadata,x.usage_metadata].some(u=>
+    hasOwnAny(u,GEMINI_ONLY_KEYS)||[u,u?.input_tokens_details,u?.prompt_tokens_details].some(d=>hasOwnAny(d,OPENAI_WRITE_KEYS)))){
+    warn('ambiguousUsageFormat:'+at.file+':'+at.line);return {error:true};
+  }
   const containers=[];
   const wrapped=hasOwnAny(msg?.usage,ANTHROPIC_KEYS);
   if(wrapped)containers.push(msg.usage);
@@ -921,58 +954,108 @@ function extractAnthropic(x,at,warn){
 }
 
 function parseGeminiContainer(u,at,warn){
-  if(!hasOwnAny(u,GEMINI_KEYS))return {skip:true};
-  const promptRes=uniqueDefined([u.promptTokenCount,u.prompt_token_count],'usageFieldConflict',at,warn);
-  const toolRes=uniqueDefined([u.toolUsePromptTokenCount,u.tool_use_prompt_token_count],'usageFieldConflict',at,warn);
-  const readRes=uniqueDefined([u.cachedContentTokenCount,u.cached_content_token_count],'usageFieldConflict',at,warn);
-  const writeRes=uniqueDefined([u.cacheWriteTokenCount,u.cache_write_token_count],'usageFieldConflict',at,warn);
-  const candRes=uniqueDefined([u.candidatesTokenCount,u.candidates_token_count],'usageFieldConflict',at,warn);
-  const thoughtRes=uniqueDefined([u.thoughtsTokenCount,u.thoughts_token_count],'usageFieldConflict',at,warn);
-  const totalRes=uniqueDefined([u.totalTokenCount,u.total_token_count],'usageFieldConflict',at,warn);
-  if([promptRes,toolRes,readRes,writeRes,candRes,thoughtRes,totalRes].some(r=>r.conflict))return {error:true};
-  const prompt=promptRes.value,toolUse=toolRes.value??0,read=readRes.value??0,write=writeRes.value??0;
-  const candidates=candRes.value??0,rawThoughts=thoughtRes.value,total=totalRes.value;
-  const thinking=rawThoughts!=null?rawThoughts:(total!=null&&integer(prompt)&&integer(toolUse)&&integer(candidates)&&total===prompt+toolUse+candidates?0:null);
-  const output=candidates+(thinking??0);
-  const promptUncached=prompt-read-write;
-  const row={uncached:promptUncached+toolUse,read,write,output,thinking};
-  if(!integer(prompt)||!integer(toolUse)||!integer(read)||!integer(write)||!integer(candidates)||promptUncached<0||
-     !valid({...row,time:null},true)||(total!==undefined&&total!==null&&(!integer(total)||prompt+toolUse+output!==total))){
-    warn('invalidUsage:'+at.file+':'+at.line);
-    return {error:true};
+  const interaction=hasOwnAny(u,GEMINI_INTERACTION_KEYS);
+  if(interaction&&hasOwnAny(u,GEMINI_KEYS)){
+    warn('ambiguousUsageFormat:'+at.file+':'+at.line);return {error:true};
   }
-  if(row.uncached+row.read+row.write+row.output===0){warn('emptyRecordUsage:'+at.file+':'+at.line);return {error:true};}
-  return {row};
+  // Resolve aliases within one API only. Independent copies are checked below.
+  const fields=interaction?[
+    [u.total_input_tokens,u.totalInputTokens],[u.total_tool_use_tokens,u.totalToolUseTokens],
+    [u.total_cached_tokens,u.totalCachedTokens],[u.total_cache_write_tokens,u.totalCacheWriteTokens],
+    [u.total_output_tokens,u.totalOutputTokens],[u.total_thought_tokens,u.totalThoughtTokens],
+    [u.total_tokens,u.totalTokens]
+  ]:[
+    [u.promptTokenCount,u.prompt_token_count],[u.toolUsePromptTokenCount,u.tool_use_prompt_token_count],
+    [u.cachedContentTokenCount,u.cached_content_token_count],[u.cacheWriteTokenCount,u.cache_write_token_count],
+    [u.candidatesTokenCount,u.candidates_token_count],[u.thoughtsTokenCount,u.thoughts_token_count],
+    [u.totalTokenCount,u.total_token_count]
+  ];
+  const counts=fields.map(pair=>uniqueDefined(pair,'usageFieldConflict',at,warn));
+  if(counts.some(r=>r.conflict))return {error:true};
+  const [prompt,toolUse=0,read=0,write=0,candidates,thoughts,total]=counts.map(r=>r.value);
+  const invalid=()=>{warn('invalidUsage:'+at.file+':'+at.line);return {error:true};};
+  if(!integer(prompt)||counts.some(({value})=>value!==undefined&&!integer(value))||
+     read+write>prompt||!integer(prompt+toolUse))return invalid();
+  // A missing output count can mean zero for a blocked response if the total corroborates it.
+  if(interaction&&candidates===undefined&&total===undefined)return invalid();
+  const output=(candidates??0)+(thoughts??0);
+  const thinking=thoughts??(total!==undefined?0:null);
+  const row={uncached:prompt-read-write+toolUse,read,write,output,thinking};
+  if(!valid({...row,time:null},true)||(total!==undefined&&prompt+toolUse+output!==total))return invalid();
+  if(prompt+toolUse+output===0){warn('emptyRecordUsage:'+at.file+':'+at.line);return {error:true};}
+  return {row,toolUse};
 }
 
 function extractGemini(x,at,warn){
-  const body=plainObj(x.response)?x.response:null;
-  if(hasMalformedContainer([x.usageMetadata,x.usage_metadata,body?.usageMetadata,body?.usage_metadata],at,warn))return {error:true};
-  const containers=[body?.usageMetadata,body?.usage_metadata].filter(c=>hasOwnAny(c,GEMINI_KEYS));
-  const wrapped=containers.length>0;
-  for(const cand of [x.usageMetadata,x.usage_metadata])if(hasOwnAny(cand,GEMINI_KEYS))containers.push(cand);
-  if(hasOwnAny(x,GEMINI_KEYS))containers.push(x);
+  const respBody=plainObj(x.response)?x.response:null;
+  const interBody=plainObj(x.interaction)?x.interaction:null;
+  const bodies=[respBody,interBody,x].filter(Boolean);
+  const containers=[],owners=[],innerCreated=[],otherTimes=[x.createTime,x.create_time],detachedTimes=[];
+  for(const body of bodies){
+    const usage=[body.usageMetadata,body.usage_metadata,body.usage];
+    if(hasMalformedContainer(usage,at,warn))return {error:true};
+    if(body===x)usage.push(x);
+    if(usage.some(c=>hasOwnAny(c,NOT_GEMINI_KEYS))){
+      warn('ambiguousUsageFormat:'+at.file+':'+at.line);return {error:true};
+    }
+    const local=usage.filter(c=>hasOwnAny(c,GEMINI_ANY_KEYS));
+    containers.push(...local);
+    if(local.length)owners.push(body);
+    if(body!==x){
+      // Only the wrapper that supplied usage can distinguish its clock from the logger's.
+      const times=local.length?innerCreated:detachedTimes;
+      times.push(body.createTime,body.create_time,body.created,body.created_at);
+      (local.length?otherTimes:detachedTimes).push(body.timestamp);
+    }
+  }
   if(!containers.length)return {skip:true};
   const parsed=[];
   for(const c of containers){
     const res=parseGeminiContainer(c,at,warn);
     if(res.error)return {error:true};
-    if(res.row)parsed.push(res.row);
+    parsed.push(res);
   }
-  if(parsed.slice(1).some(r=>!sameNormalizedUsage(parsed[0],r))){
+  if(parsed.slice(1).some(p=>p.toolUse!==parsed[0].toolUse||!sameNormalizedUsage(parsed[0].row,p.row))){
     warn('usageContainerConflict:'+at.file+':'+at.line);
     return {error:true};
   }
-  const modelRes=uniqueDefined([x.modelVersion,x.model_version,x.model,body?.modelVersion,body?.model_version,body?.model],'modelFieldConflict',at,warn);
+  const wrapped=owners.some(b=>b!==x);
+  // A sibling without usage cannot assign its ID or model to an independently metered response.
+  const metadata=wrapped?bodies.filter(b=>b===x||owners.includes(b)):bodies;
+  const modelRes=uniqueDefined([...metadata,...containers].flatMap(c=>[c.modelVersion,c.model_version,c.model]),'modelFieldConflict',at,warn);
   if(modelRes.conflict)return {error:true};
-  const tm=resolveVendorTime(x,wrapped,[body?.createTime,body?.create_time],[x.createTime,x.create_time,body?.timestamp],at,warn);
-  const reqId=resolveAliasIdGroup([x.requestId,x.request_id,body?.requestId,body?.request_id],at,warn);
-  const respId=resolveAliasIdGroup([x.responseId,x.response_id,body?.responseId,body?.response_id,body?.id??x.id],at,warn);
-  if(tm.invalid||reqId.invalid||respId.invalid)return {error:true};
-  return {row:{...at,...parsed[0],time:tm.time,reqId:reqId.id,respId:respId.id,model:modelRes.value}};
+  if(!wrapped)otherTimes.push(...detachedTimes);
+  const tm=resolveVendorTime(x,wrapped,innerCreated,otherTimes,at,warn);
+  if(tm.invalid)return {error:true};
+  if(wrapped&&detachedTimes.length){
+    const extra=resolveMetadataTime(detachedTimes,at,warn);
+    if(extra.invalid)return {error:true};
+    if(extra.time!==null&&extra.time!==tm.time){warn('timestampConflict:'+at.file+':'+at.line);return {error:true};}
+  }
+  const reqId=resolveAliasIdGroup(metadata.flatMap(b=>[b.requestId,b.request_id]),at,warn);
+  const nestedIds=metadata.filter(b=>b!==x&&b.id!=null).map(b=>b.id);
+  const respId=resolveAliasIdGroup([
+    ...metadata.flatMap(b=>[b.responseId,b.response_id]),...nestedIds,
+    ...(!nestedIds.length||owners.includes(x)?[x.id]:[])
+  ],at,warn);
+  if(reqId.invalid||respId.invalid)return {error:true};
+  return {row:{...at,...parsed[0].row,time:tm.time,reqId:reqId.id,respId:respId.id,model:modelRes.value}};
 }
 
 const formatExtractors={standard:extractStandard,openai:extractOpenAi,anthropic:extractAnthropic,gemini:extractGemini};
+
+// JSON.parse can round a fraction to a safe integer, including a tiny negative to -0.
+// Check the original decimal only for token counts, leaving timestamps and other metadata alone.
+function parseRecordJson(text){
+  if(!/:\s*-?\d+[.eE]/.test(text))return JSON.parse(text);
+  return JSON.parse(text,(key,value,ctx)=>{
+    if(!Number.isSafeInteger(value)||!/[.eE]/.test(ctx.source)||
+       !(/(?:_tokens|Tokens|TokenCount|_token_count)$/.test(key)||STANDARD_KEYS.includes(key)))return value;
+    const [mantissa,exponent=0]=ctx.source.split(/[eE]/);
+    const fraction=(mantissa.split('.')[1]?.length??0)-Number(exponent);
+    return fraction>0&&/[1-9]/.test(mantissa.replace('.','').slice(-fraction))?NaN:value;
+  });
+}
 
 export async function readRecords(s,opt,warn){
   const format=s.format||'standard';
@@ -1012,7 +1095,7 @@ export async function readRecords(s,opt,warn){
     const text=(opt.stdinText??'').replace(/^\uFEFF/,'').trim();
     if(!text){warn('missingUsage');return {s,format,rows:[],warn};}
     let parsed,okWhole=false;
-    try{parsed=JSON.parse(text);okWhole=true;}catch{}
+    try{parsed=parseRecordJson(text);okWhole=true;}catch{}
     if(okWhole){
       if(Array.isArray(parsed)){
         parsed.forEach((item,i)=>{
@@ -1028,7 +1111,7 @@ export async function readRecords(s,opt,warn){
         n++;
         if(!line.trim())continue;
         let row;
-        try{row=JSON.parse(line.charCodeAt(0)===0xfeff?line.slice(1):line);}
+        try{row=parseRecordJson(line.charCodeAt(0)===0xfeff?line.slice(1):line);}
         catch{warn('invalidJSON:stdin:'+n);continue;}
         if(!plainObj(row)){warn('invalidRow:'+n);continue;}
         handleRow(row,n);
@@ -1039,7 +1122,7 @@ export async function readRecords(s,opt,warn){
     return {s,format,rows:[],warn};
   }else if(/\.jsonl(?:\.zst)?$/i.test(s.file)){
     if(s.file.endsWith('.zst'))info.zstd=1;
-    await readLines(s.file,handleRow,warn);
+    await readLines(s.file,handleRow,warn,parseRecordJson);
   }else{
     const before=fs.statSync(s.file);
     let raw;
@@ -1051,7 +1134,7 @@ export async function readRecords(s,opt,warn){
     const trimmed=raw.trim();
     if(trimmed){
       let parsed,okWhole=false;
-      try{parsed=JSON.parse(trimmed);okWhole=true;}catch{}
+      try{parsed=parseRecordJson(trimmed);okWhole=true;}catch{}
       if(okWhole){
         if(Array.isArray(parsed)){
           parsed.forEach((item,i)=>{
@@ -1067,7 +1150,7 @@ export async function readRecords(s,opt,warn){
           n++;
           if(!line.trim())continue;
           let row;
-          try{row=JSON.parse(line.charCodeAt(0)===0xfeff?line.slice(1):line);}
+          try{row=parseRecordJson(line.charCodeAt(0)===0xfeff?line.slice(1):line);}
           catch{warn('invalidJSON:'+labelName+':'+n);continue;}
           if(!plainObj(row)){warn('invalidRow:'+n);continue;}
           handleRow(row,n);

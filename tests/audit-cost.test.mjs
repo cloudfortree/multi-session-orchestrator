@@ -850,7 +850,8 @@ test('universal --records supports standard, openai, anthropic, and gemini forma
 test('--list-prices, --extra-prices overlay, --rate inline, and opt-in --fetch-missing',async()=>{
   const lp=run(['--list-prices','--vendor','anthropic']);
   assert.equal(lp.mode,'prices');
-  assert.equal(lp.counts.anthropic,27);
+  assert.equal(lp.counts.anthropic,29);
+  assert(lp.models.anthropic.includes('claude-sonnet-5-6'));
   assert(lp.models.anthropic.includes('claude-sonnet-5-5'));
 
   // Inline --rate with long tier and null cache write.
@@ -2112,7 +2113,9 @@ test('wrapped vendor records use server creation for cutoffs, deduplication and 
     ['openai','response','created',{usage:{prompt_tokens:1000,completion_tokens:10}}],
     ['anthropic','message','created_at',{usage:{input_tokens:1000,output_tokens:10}}],
     ['gemini','response','createTime',{usageMetadata:{promptTokenCount:1000,candidatesTokenCount:10}}],
-    ['gemini','response','create_time',{usage_metadata:{prompt_token_count:1000,candidates_token_count:10}}]
+    ['gemini','response','create_time',{usage_metadata:{prompt_token_count:1000,candidates_token_count:10}}],
+    ['gemini','interaction','created',{usage:{total_input_tokens:1000,total_output_tokens:10}}],
+    ['gemini','interaction','created_at',{usage:{totalInputTokens:1000,totalOutputTokens:10}}]
   ]){
     const rec=(timestamp,time,id='a')=>({timestamp,[wrapper]:{id,model:'clock',[created]:time,...usage}});
     const args=['--records','-','--format',format,'--extra-prices',prices];
@@ -2422,4 +2425,281 @@ test('unknown price conditions preserve known thresholds and use marked base est
   assert.equal(b.pricing.fetched['vendor/bounded'].unsupportedOverride,true);
   assert.equal(b.pricing.fetched['vendor/bounded'].baseOnly,undefined);
   assert.deepEqual(hits,['/catalog','/fallback','/catalog']);
+});
+
+test('Codex long-context sessions surface login-state flat-rate note unless access-mode is api',async t=>{
+  const home=fs.mkdtempSync(path.join(root,'codex-login-note-'));
+  const id='77777777-7777-4777-8777-777777777777';
+  const dir=path.join(home,'sessions','2026','12','27');
+  fs.mkdirSync(dir,{recursive:true});
+  const ts='2026-12-27T10:00:00.000Z';
+  fs.writeFileSync(path.join(dir,'rollout-2026-12-27T10-00-00-'+id+'.jsonl'),lines([
+    {timestamp:ts,type:'session_meta',payload:{id,model:'gpt-6.3-astra'}},
+    {timestamp:ts,type:'turn_context',payload:{turn_id:'88888888-8888-4888-8888-888888888888',model:'gpt-6.3-astra'}},
+    {timestamp:ts,type:'token_usage_record',payload:{
+      response_id:'resp-long-1',model:'gpt-6.3-astra',
+      usage:{input_tokens:300000,cached_input_tokens:280000,output_tokens:1000,reasoning_output_tokens:200,total_tokens:301000}
+    }}
+  ]));
+  const baseArgs=['--home',home,'--source','codex:'+id];
+  const def=run(baseArgs,0);
+  assert.equal(def.ok,true);
+  assert(def.totals.apiUsd>def.totals.baseUsd);
+  assert(def.notes.some(n=>n.startsWith('codexLoginNoLongMultiplier:')));
+  const sub=run([...baseArgs,'--access-mode','subscription'],0);
+  assert(sub.notes.some(n=>n.startsWith('codexLoginNoLongMultiplier:')));
+  const api=run([...baseArgs,'--access-mode','api'],0);
+  assert(!api.notes.some(n=>n.startsWith('codexLoginNoLongMultiplier:')));
+  const mixed=run([...baseArgs,'--access-mode','mixed']);
+  for(const r of [sub,api,mixed]){
+    assert.equal(r.scopeDigest,def.scopeDigest);
+    assert.deepEqual(r.totals,def.totals);
+    assert.deepEqual(r.warnings,[]);
+    assert.equal(r.ok,true);
+  }
+  assert.match(mixed.notes[0],/^codexLoginNoLongMultiplier:/);
+  const flat=run([...baseArgs,'--rate','gpt-6.3-astra=1,1,1,1@272000:1,1,1,1']);
+  assert.equal(flat.totals.long,1);
+  assert.deepEqual(flat.notes,[]);
+  const input=lines([{...priceRow('gpt-6.2-cyber'),uncached:300000,accessMode:'api'}]);
+  const noCodex=run(['--records','-'],0,{input});
+  assert.deepEqual(noCodex.notes,[]);
+  const conflict=run([...baseArgs,'--access-mode','api','--records','-'],1,{input:input.replace('"api"','"subscription"')});
+  assert(conflict.warnings.some(w=>w.includes('accessModeConflict')));
+  assert.deepEqual(conflict.notes,[]);
+  const {env}=await loopbackCatalog(t,[{id:'vendor/base',pricing:{prompt:'0.000001',completion:'0.000002',
+    overrides:[{region:'test',prompt:'0.000003'}]}}]);
+  const compact=await runAsync([...baseArgs,'--records','-','--fetch-missing','--output',path.join(home,'report.json')],0,
+    {env,input:lines([priceRow('vendor/base')])});
+  assert.match(compact.notes[0],/^codexLoginNoLongMultiplier:/);
+  assert.match(compact.notes[1],/^baseOnlyEstimate:/);
+});
+
+test('new bundled models (claude-*-5-6, gpt-6.2-cyber), AG enum 1556, dotted Anthropic aliases, and exact gpt-5.6-luna long rate',()=>{
+  const input=lines([
+    {timestamp:'2026-12-27T10:00:00Z',model:'claude-opus-5-6',uncached:100000,read:50000,write:20000,output:10000},
+    {timestamp:'2026-12-27T10:00:01Z',model:'claude-sonnet-5.6',uncached:100000,read:50000,write:20000,output:10000},
+    {timestamp:'2026-12-27T10:00:02Z',model:'gpt-6.2-cyber',uncached:10000,read:0,write:0,output:1000},
+    {timestamp:'2026-12-27T10:00:03Z',model:'1556',uncached:100000,read:100000,write:0,output:10000},
+    {timestamp:'2026-12-27T10:00:04Z',model:'gpt-5.6-luna',uncached:300000,read:0,write:0,output:100000}
+  ]);
+  const r=run(['--records','-'],0,{input});
+  assert.equal(r.ok,true);
+  assert.equal(r.byModel['claude-opus-5-6'].baseUsdExact,'0.71');
+  assert.equal(r.byModel['claude-sonnet-5-6'].baseUsdExact,'0.355');
+  assert.equal(r.byModel['gpt-6.2-cyber'].baseUsdExact,'0.6');
+  assert.equal(r.byModel['gemini-helium'].baseUsdExact,'0.2325');
+  // 300k * 0.4 / 1e6 + 100k * 1.8 / 1e6 = 0.12 + 0.18 = exact 0.3 (not 0.29999999999999998)
+  assert.equal(r.byModel['gpt-5.6-luna'].apiUsdExact,'0.3');
+});
+
+test('OpenAI Responses API cache_write_tokens_details and Gemini Interactions API usage format',()=>{
+  // 1) OpenAI Responses API 30m-only cache_write_tokens + details
+  const oaOk=lines([
+    {
+      timestamp:'2026-12-27T12:00:05Z',
+      response:{
+        id:'resp_oa_30m',created_at:1798372800,model:'gpt-6.3-astra',
+        usage:{
+          input_tokens:12000,output_tokens:1000,total_tokens:13000,
+          input_tokens_details:{
+            cached_tokens:4000,cache_write_tokens:7000,
+            cache_write_tokens_details:{ttl_30m_tokens:7000,ttl_12h_tokens:0}
+          },
+          output_tokens_details:{reasoning_tokens:200}
+        }
+      }
+    },
+    {
+      id:'resp_oa_sum',created_at:1798372801,model:'gpt-6.3-astra',
+      usage:{
+        input_tokens:10000,output_tokens:500,total_tokens:10500,
+        input_tokens_details:{
+          cached_tokens:2000,
+          cache_write_tokens_details:{ttl_30m_tokens:3000}
+        }
+      }
+    }
+  ]);
+  const rOa=run(['--records','-','--format','openai'],0,{input:oaOk});
+  assert.equal(rOa.ok,true);
+  assert.deepEqual([rOa.totals.uncached,rOa.totals.read,rOa.totals.write,rOa.totals.output],[6000,6000,10000,1500]);
+
+  // 2) OpenAI 12h cache write emits warning (never silently billed as 30m for clean exit 0)
+  const oa12h=lines([{
+    id:'resp_oa_12h',created_at:1798372802,model:'gpt-6.3-astra',
+    usage:{
+      input_tokens:12000,output_tokens:100,total_tokens:12100,
+      input_tokens_details:{
+        cached_tokens:4000,cache_write_tokens:7000,
+        cache_write_tokens_details:{ttl_30m_tokens:3000,ttl_12h_tokens:4000}
+      }
+    }
+  }]);
+  const r12h=run(['--records','-','--format','openai'],1,{input:oa12h});
+  assert(r12h.warnings.some(w=>w.includes('openai12hCacheWrite:')));
+  assert.deepEqual([r12h.totals.uncached,r12h.totals.read,r12h.totals.write],[1000,4000,7000]);
+
+  // 3) OpenAI cache_write_tokens mismatch or unknown TTL key fails closed
+  const oaBad=lines([
+    {id:'bad1',model:'gpt-6.3-astra',usage:{input_tokens:10000,output_tokens:100,input_tokens_details:{cache_write_tokens:5000,cache_write_tokens_details:{ttl_30m_tokens:4000,ttl_12h_tokens:0}}}},
+    {id:'bad2',model:'gpt-6.3-astra',usage:{input_tokens:10000,output_tokens:100,input_tokens_details:{cache_write_tokens_details:{ttl_30m_tokens:1000,ttl_24h_tokens:500}}}}
+  ]);
+  const rBad=run(['--records','-','--format','openai'],1,{input:oaBad});
+  assert.equal(rBad.totals.requests,0);
+
+  // 4) Gemini Interactions API (direct + wrapped with distinct logger timestamp)
+  const gInteract=lines([
+    {
+      id:'inter_1',model:'gemini-helium',created:'2026-12-27T12:00:00Z',
+      usage:{
+        total_input_tokens:582,total_cached_tokens:128,
+        total_output_tokens:74,total_thought_tokens:49,
+        total_tool_use_tokens:0,total_tokens:705
+      }
+    },
+    {
+      timestamp:'2026-12-27T12:00:09Z',
+      interaction:{
+        id:'inter_2',model:'gemini-4-neon',created:'2026-12-27T12:00:02Z',
+        usage:{
+          total_input_tokens:10000,total_cached_tokens:8000,
+          total_output_tokens:200,total_thought_tokens:300,
+          total_tool_use_tokens:500,total_tokens:11000
+        }
+      }
+    }
+  ]);
+  const rGem=run(['--records','-','--format','gemini'],0,{input:gInteract});
+  assert.equal(rGem.ok,true);
+  // inter_1: uncached=454, read=128, output=123, thinking=49; inter_2: uncached=2500, read=8000, output=500, thinking=300
+  assert.deepEqual([rGem.totals.uncached,rGem.totals.read,rGem.totals.write,rGem.totals.output,rGem.totals.knownThinking],[2954,8128,0,623,349]);
+  assert.equal(rGem.meteredThrough,'2026-12-27T12:00:02.000Z');
+
+  // 5) Gemini Interactions API total_tokens mismatch fails closed
+  const gBad=lines([{
+    id:'inter_bad',model:'gemini-helium',created:'2026-12-27T12:00:00Z',
+    usage:{total_input_tokens:582,total_cached_tokens:128,total_output_tokens:74,total_thought_tokens:49,total_tokens:999}
+  }]);
+  const rGemBad=run(['--records','-','--format','gemini'],1,{input:gBad});
+  assert.equal(rGemBad.totals.requests,0);
+});
+
+test('Responses cache writes require independent, consistent counts for each TTL and each usage copy',()=>{
+  const args=['--records','-','--format','openai','--rate','meter=1,2,3,4'];
+  const detail=(short,long,total,extra)=>({cache_write_tokens:total,
+    cache_write_tokens_details:{ttl_30m_tokens:short,ttl_12h_tokens:long,...extra}});
+  const usage=(d,more)=>({input_tokens:20,output_tokens:3,input_tokens_details:d,...more});
+  const row=(u,more)=>({timestamp:priceAt,model:'meter',usage:u,...more});
+  const u=usage(detail(3,2));
+  const copy=run(args,1,{input:lines([row(u,{response:{usage:u}}),row(usage(detail(undefined,4)))])});
+  assert.deepEqual([copy.totals.requests,copy.totals.write,copy.totals.uncached],[2,9,31]);
+  assert.equal(copy.warnings.filter(w=>w.includes('openai12hCacheWrite')).length,2);
+  const ok=run(args,0,{input:lines([row(usage(detail(7,0,7,{version:'1'}),{...detail(7),cache_write_input_tokens:7})),
+    row(usage({cache_write_tokens:4})),row(usage({cached_tokens:3},detail(5)))])});
+  assert.deepEqual([ok.totals.requests,ok.totals.write,ok.totals.uncached],[3,16,41]);
+  const invalid=[
+    ...[null,-1,0.1,'2',true,Number.MAX_SAFE_INTEGER+1].flatMap(v=>[row(usage(detail(v,0))),row(usage(detail(1,v)))]),
+    row(usage(detail())),row(usage(detail(1,0,null))),row(usage(detail(Number.MAX_SAFE_INTEGER,1))),
+    row(usage(detail(16),{cached_input_tokens:5})),row(usage(detail(undefined,undefined,2,{ttl_24h_tokens:2}))),
+    row(usage({cache_write_tokens_details:null})),row(usage({cache_write_tokens_details:[]})),
+    row(usage(detail(3,0,5),detail(undefined,2))),row(usage(detail(3,2),detail(2,3))),
+    row(usage(detail(3),{cache_write_input_tokens:2})),row(usage(detail(3),{total_input_tokens:100})),
+    row(u,{response:{usage:usage(detail(4,1))}}),row(u,{response:{usage:usage(detail(6))}}),
+    row({...u,model:'other'}),row({...u,input_tokens:Number.MAX_SAFE_INTEGER})
+  ];
+  const bad=run(args,1,{input:lines(invalid)});
+  assert.equal(bad.totals.requests,0);
+  assert.equal(bad.warnings.filter(w=>w.includes('usageContainerConflict')).length,2);
+  assert(!bad.warnings.some(w=>w.includes('openai12hCacheWrite')));
+  const foreign=run(['--records','-','--format','anthropic','--rate','meter=1,2,3,4'],1,{input:lines([row(u)])});
+  assert(foreign.warnings.some(w=>w.includes('ambiguousUsageFormat')));
+  const annotated=row({input_tokens:20,cached_input_tokens:6,output_tokens:3});
+  const legacy=run(['--records','-','--format','anthropic','--rate','meter=1,2,3,4'],0,{input:lines([annotated])});
+  assert.deepEqual([legacy.totals.uncached,legacy.totals.read],[20,0]);
+  assert.notEqual(legacy.scopeDigest,run(args,0,{input:lines([annotated])}).scopeDigest);
+});
+
+test('Gemini keeps API families separate, verifies totals and binds generation time to the metered wrapper',()=>{
+  const args=['--format','gemini','--records','-','--rate','meter=1,2,3,4'];
+  const usage={total_input_tokens:20,total_cached_tokens:6,total_cache_write_tokens:4,
+    total_tool_use_tokens:2,total_output_tokens:3,total_thought_tokens:1,total_tokens:26};
+  const usageMetadata={promptTokenCount:20,cachedContentTokenCount:6,cacheWriteTokenCount:4,
+    toolUsePromptTokenCount:2,candidatesTokenCount:3,thoughtsTokenCount:1,totalTokenCount:26};
+  const row=fields=>({timestamp:priceAt,model:'meter',...fields});
+  const inter=more=>row({interaction:{id:'sample',usage,...more}});
+  const ok=run(args,0,{input:lines([row({usage,usageMetadata}),inter({created:beforePrice}),
+    row({usage:{totalInputTokens:5,totalTokens:5}})])});
+  assert.deepEqual([ok.totals.requests,ok.totals.uncached,ok.totals.read,ok.totals.write,
+    ok.totals.output,ok.totals.knownThinking,ok.totals.raw],[3,29,12,8,8,2,57]);
+  const independent=run(args,0,{input:lines(['a','b'].map(id=>row({id,response:{usageMetadata},
+    interaction:{id:'shared',requestId:'other',model:'unrelated'}})))});
+  assert.deepEqual([independent.totals.requests,independent.duplicates],[2,0]);
+  const clocks=run(args,1,{input:lines([
+    row({response:{usageMetadata},interaction:{created:beforePrice}}),
+    row({response:{createTime:beforePrice},interaction:{usage}}),
+    {model:'meter',response:{usageMetadata},interaction:{created:beforePrice}},
+    row({response:{usageMetadata,createTime:priceAt},interaction:{usage,created:beforePrice}})
+  ])});
+  assert.equal(clocks.totals.requests,0);
+  assert.equal(clocks.warnings.filter(w=>w.includes('timestampConflict')).length,4);
+  const max=Number.MAX_SAFE_INTEGER;
+  const invalid=[
+    {usage:{total_input_tokens:20}},{usage:{total_tokens:1}},{usage:{total_input_tokens:20,candidatesTokenCount:3}},
+    {usage:{...usage,...usageMetadata}},{usage:{...usage,output_tokens:100}},{usage:{...usage,totalCachedTokens:7}},
+    {usage,usageMetadata:{...usageMetadata,toolUsePromptTokenCount:1,promptTokenCount:21}},
+    {usage:{total_input_tokens:max,total_output_tokens:2}},
+    {usage:{total_input_tokens:max,total_cached_tokens:20,total_tool_use_tokens:2,total_output_tokens:0}},
+    {usage:{total_input_tokens:1,total_output_tokens:max,total_thought_tokens:1}},
+    {usage:{...usage,total_cache_write_tokens:15}},{usage:{...usage,total_tool_use_tokens:-1,total_tokens:23}},
+    {usage:{...usage,total_thought_tokens:-1,total_tokens:24}},
+    {usage:{...usage,total_cached_tokens:0.5}},{usage:{...usage,total_cache_write_tokens:-1}},
+    {usage:{...usage,model:'other'}},{usage:{...usage,total_output_tokens:'3'}},
+    {interaction:{usage},usage:{total_tokens:25}},{interaction:{usage},usageMetadata:{...usageMetadata,cacheWriteTokenCount:2}},
+    {interaction:{usage,id:'a'},response:{usageMetadata,id:'b'}},{interaction:{usage,id:'a'},usage,id:'b'}
+  ];
+  const bad=run(args,1,{input:lines(invalid.map(row))});
+  assert.equal(bad.totals.requests,0);
+  assert.equal(bad.warnings.filter(w=>w.includes('recordIdConflict')).length,2);
+  const std=run(['--records','-'],1,{input:lines([{...priceRow('gpt-6.2-sol'),interaction:{usage}}])});
+  assert(std.warnings.some(w=>w.includes('ambiguousUsageFormat')));
+});
+
+test('individually safe token counts cannot overflow the aggregate ledger',()=>{
+  const r=run(['--records','-','--format','gemini','--rate','meter=1,2,3,4'],1,{input:lines(
+    [Number.MAX_SAFE_INTEGER-1,2].map(total_input_tokens=>({model:'meter',timestamp:priceAt,
+      usage:{total_input_tokens,total_output_tokens:0}})))});
+  assert(r.warnings.some(w=>w.includes('tokenCountOverflow')));
+  assert.equal(r.totals.raw,Number.MAX_SAFE_INTEGER-1);
+});
+
+test('numeric token validation uses JSON literals even when fractions round to integers',()=>{
+  const args=['--format','openai','--rate','meter=1,2,3,4'];
+  const req=n=>'{"model":"meter","usage":{"input_tokens":12,"output_tokens":1,'+
+    '"input_tokens_details":{"cache_write_tokens_details":{"ttl_30m_tokens":'+n+'}}}}';
+  const rows=['1.00000000000000001','-1e-400','0.1e1','2.00','1e1'].map(req);
+  const zst=path.join(root,'fractional-writes.jsonl.zst');
+  write(zst,zstdCompressSync(rows.join('\n')));
+  for(const r of [run([...args,'--records',zst],1),run([...args,'--records','-'],1,{input:'['+rows.join(',')+']'})]){
+    assert.deepEqual([r.totals.requests,r.totals.write],[3,13]);
+    assert.equal(r.warnings.filter(w=>w.includes('invalidUsage')).length,2);
+  }
+  const input='{"model":"meter","usage":{"total_input_tokens":12,"total_cached_tokens":-1e-400,"total_output_tokens":1}}';
+  const gem=run(['--records','-','--format','gemini','--rate','meter=1,2,3,4'],1,{input});
+  assert.equal(gem.totals.requests,0);
+});
+
+test('models.dev context tiers apply strictly above their own boundary during provisional audits',async t=>{
+  const tier={type:'context',size:272000},high={input:4,output:15,tier};
+  const cost={input:2,output:10,cache_read:0.1,cache_write:2.5,tiers:[high],context_over_200k:{input:7,output:30}};
+  const {env,hits}=await loopbackCatalog(t,[],{openai:{models:{
+    'gpt-example-ctx':{cost},'gpt-example-bounded':{cost:{...cost,tiers:[{...high,region:'test'}]}}
+  }}});
+  const args=['--records','-','--fetch-missing'];
+  const rec=(uncached,id,model='gpt-example-ctx')=>({...priceRow(model,id),uncached,output:0});
+  const known=await runAsync(args,0,{env,input:lines([rec(272000,1),rec(272001,2)])});
+  assert.deepEqual([known.totals.long,known.totals.apiUsdExact,known.scope.provisional],[1,'1.632004',true]);
+  const unknown=await runAsync(args,1,{env,input:lines([{...rec(272000,3),write:1},rec(272001,4,'gpt-example-bounded')])});
+  assert.deepEqual([unknown.totals.unpriced,unknown.totals.apiUsd],[2,null]);
+  assert.deepEqual(hits,['/catalog','/fallback','/catalog','/fallback']);
 });

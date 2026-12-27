@@ -44,7 +44,7 @@
 
 没有现成本机会话清单时，可以先用 `--list-projects`、`--project` 或 `--workspace` 预览[项目候选](references/cost.md#项目候选)，剔除无关分支后再走[一键出数](references/cost.md#一键出数)。核算复杂任务时，支持通过互斥的 `groups` 清单（`sources` / `turns`）把正常开发、独立审查与审查协调跨本机与通用记录分开统计（见[审查独立核算](references/cost.md#审查独立核算)），加上 `--cold-threshold N` 定位单笔大额未缓存输入和零缓存冷启动，通过 `--access-mode api | subscription | mixed` 显式标记接入方式（绝不凭套餐名反猜），并在需要对照旧版 UI 面板口径时显式开启 `--panel-comparison`。
 
-随附的 `scripts/prices.json`（版本 `2026-12-20-standard-r2`）收录了 **110** 个直接定价型号和 **104** 个别名与数字枚举映射，覆盖 OpenAI（63）、Anthropic（27）与 Google Gemini（20），可用 `--list-prices [--vendor ...]` 离线速查。脚本基于精确 BigInt 逐笔计算标准标价等效（`baseUsd` / `baseUsdExact`）与跨档长上下文 API 等效（`apiUsd` / `apiUsdExact`，见[统一换算](references/cost.md#统一换算)），也支持用 `--model-factor` 和 `--tier-factor` 并列试算用户[指定倍率](references/cost.md#指定倍率)，并支持 `--extra-prices` 局部覆写、`--rate MODEL=U,R,W,O[@ABOVE:LU,LR,LW,LO]` 行内单价或 `--prices` 替换全表。遇到未登记型号时，`audit-cost.mjs` 默认保持离线（告警并返回退出码 `1`，整账美元置空）；快算场景可显式传入 `--fetch-missing`（仅外发脱敏模型 ID，结果标 `pricing.provisional: true` 且会被 `gate.mjs` 拒作正式绑定），正式补价可运行独立 `scripts/lookup-price.mjs` 一步拉取官方 `.md` 定价表与 OpenRouter / `models.dev` 免费公开 API 并输出覆写草稿（`--emit-overlay`，见[查证费率](references/cost.md#查证费率)）。报告中的 `billing.paymentUsd`、`billing.creditsCharged` 和 `billing.quotaPercent` 始终留空（详见[登录与实付](references/cost.md#登录与实付)）。
+随附的 `scripts/prices.json`（版本 `2026-12-28-standard-r1`）收录了 **113** 个直接定价型号和 **133** 个别名与数字枚举映射，覆盖 OpenAI（64）、Anthropic（29）与 Google Gemini（20），可用 `--list-prices [--vendor ...]` 离线速查。脚本基于精确 BigInt 逐笔计算标准标价等效（`baseUsd` / `baseUsdExact`）与跨档长上下文 API 等效（`apiUsd` / `apiUsdExact`，见[统一换算](references/cost.md#统一换算)），也支持用 `--model-factor` 和 `--tier-factor` 并列试算用户[指定倍率](references/cost.md#指定倍率)，并支持 `--extra-prices` 局部覆写、`--rate MODEL=U,R,W,O[@ABOVE:LU,LR,LW,LO]` 行内单价或 `--prices` 替换全表。遇到未登记型号时，`audit-cost.mjs` 默认保持离线（告警并返回退出码 `1`，整账美元置空）；快算场景可显式传入 `--fetch-missing`（仅外发脱敏模型 ID，结果标 `pricing.provisional: true` 且会被 `gate.mjs` 拒作正式绑定），正式补价可运行独立 `scripts/lookup-price.mjs` 一步拉取官方 `.md` 定价表与 OpenRouter / `models.dev` 免费公开 API 并输出覆写草稿（`--emit-overlay`，见[查证费率](references/cost.md#查证费率)）。报告中的 `billing.paymentUsd`、`billing.creditsCharged` 和 `billing.quotaPercent` 始终留空（详见[登录与实付](references/cost.md#登录与实付)）。
 
 ## 与外部统计及协作工具配合
 
@@ -190,7 +190,7 @@ multi-session-orchestrator/
 │   ├── inspect-sessions.mjs          # Antigravity 会话状态与增量 transcript 只读投影
 │   ├── audit-cost.mjs                # 标准化 v2 用量、等效/API 美元与冷启动离线核算入口（本机日志 + 通用记录）
 │   ├── lookup-price.mjs              # 按需双轨模型查价工具（官方 .md 定价表 + OpenRouter / models.dev API）
-│   ├── prices.json                   # 版本化标准参考价表（110 个直接定价型号，104 个别名与枚举映射）
+│   ├── prices.json                   # 版本化标准参考价表（113 个直接定价型号，133 个别名与枚举映射）
 │   ├── project-candidates.mjs        # audit-cost.mjs 内部调用的项目与工作区候选预览模块
 │   └── read-usage.mjs                # audit-cost.mjs 内部调用的只读 SQLite / JSONL / Zstandard / 通用记录解析模块
 └── tests/

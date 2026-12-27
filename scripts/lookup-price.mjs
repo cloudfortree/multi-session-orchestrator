@@ -125,6 +125,24 @@ async function fetchJson(url){
 }
 
 const stripHtml=s=>s.replace(/<[^>]+>/g,' ').replace(/\s+/g,' ').trim();
+const otherMode=/\b(?:batch|flex|priority|fast|ultrafast)\b/i;
+const nonTextPrice=s=>/\b(?:audio|speech|voice|images?|video|vision|tools?|embeddings?|training|storage)\b/i.test(s)&&!/\btext\b/i.test(s);
+function priceBoundary(line){
+  const s=line.trim().replace(/[*_]/g,'');
+  return /^#{1,6}\s/.test(s)?otherMode.test(s):/^(?:batch|flex|priority|fast|ultrafast)\b/i.test(s);
+}
+
+// A generic Input/Output header inherits its enclosing modality. Resume at a sibling heading.
+function* textPriceLines(lines){
+  let skipDepth=0;
+  for(const line of lines){
+    const h=/^\s*(#{1,6})\s+(.+)$/.exec(line);
+    if(h&&(!skipDepth||h[1].length<=skipDepth)){
+      skipDepth=nonTextPrice(h[2])?h[1].length:0;
+      yield line;
+    }else if(!skipDepth)yield line;
+  }
+}
 
 export function extractGoogleTable(rawMd,modelId){
   const md=String(rawMd??'').replace(/\r\n?/g,'\n');
@@ -152,9 +170,8 @@ export function extractGoogleTable(rawMd,modelId){
   const tail=sec.slice(standard.index+standard[0].length);
   // Modality subheadings belong to Standard. Stop before another pricing
   // mode or unrelated section, including a heading after the first table.
-  const boundaries=tail.matchAll(/^[ \t]*(?:#{1,6}[ \t]+(.+)|(?:Batch|Flex|Priority)\b.*)$/gim);
-  const stop=boundaries.find(([,title])=>!title||!/^(?:text|audio|video|images?)\b/i.test(title)||
-    /\b(?:batch|flex|priority)\b/i.test(title));
+  const boundaries=tail.matchAll(/^[ \t]*(?:#{1,6}[ \t]+(.+)|(?:\*{0,2})(?:Batch|Flex|Priority|Fast|Ultrafast)\b.*)$/gim);
+  const stop=boundaries.find(([,title])=>!title||!/^(?:text|audio|video|images?)\b/i.test(title)||otherMode.test(title));
   const std=stop?tail.slice(0,stop.index):tail;
   const tables=[...std.matchAll(/<table\b[^>]*>[\s\S]*?<\/table\s*>/gi)];
   if(!tables.length)return {ok:false,reason:'NO_STANDARD_TABLE'};
@@ -176,15 +193,27 @@ function validGoogleTable(table){
     if(!raw)return 1;
     return /^\d+$/.test(raw)?Number(raw):NaN;
   };
-  const rawRows=[...table.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)].map(m=>
-    [...m[1].matchAll(/<(t[hd])\b([^>]*)>([\s\S]*?)<\/\1>/gi)].map(c=>({
+  const rawRows=[],rowSection=[],rowGroup=[];
+  let secKind='none',group=0;
+  for(const m of table.matchAll(/<(thead|tbody|tfoot)\b[^>]*>|<\/(thead|tbody|tfoot)\s*>|<tr\b[^>]*>([\s\S]*?)<\/tr\s*>/gi)){
+    if(m[1]){
+      if(secKind!=='none')return false;
+      secKind=m[1].toLowerCase();group++;continue;
+    }
+    if(m[2]){
+      if(secKind!==m[2].toLowerCase())return false;
+      secKind='none';group++;continue;
+    }
+    const cells=[...m[3].matchAll(/<(t[hd])\b([^>]*)>([\s\S]*?)<\/\1>/gi)].map(c=>({
       tag:c[1].toLowerCase(),
       scope:parseAttr(c[2],'scope').toLowerCase(),
       colspan:parseSpan(c[2],'colspan'),
       rowspan:parseSpan(c[2],'rowspan'),
       text:stripHtml(c[3])
-    }))
-  ).filter(r=>r.length);
+    }));
+    if(cells.length){rawRows.push(cells);rowSection.push(secKind);rowGroup.push(group);}
+  }
+  if(secKind!=='none')return false;
   const grid=[];
   for(let r=0;r<rawRows.length;r++){
     grid[r]??=[];
@@ -192,7 +221,8 @@ function validGoogleTable(table){
     for(const cell of rawRows[r]){
       while(grid[r][c]!==undefined)c++;
       const cs=cell.colspan,rs=cell.rowspan;
-      if(!Number.isSafeInteger(cs)||cs<1||cs>20||!Number.isSafeInteger(rs)||rs<1||rs>50||r+rs>rawRows.length)
+      if(!Number.isSafeInteger(cs)||cs<1||cs>20||!Number.isSafeInteger(rs)||rs<1||rs>50||
+         r+rs>rawRows.length||rowGroup[r]!==rowGroup[r+rs-1])
         return false;
       for(let dr=0;dr<rs;dr++){
         grid[r+dr]??=[];
@@ -211,23 +241,35 @@ function validGoogleTable(table){
     return true;
   };
   // Bind each data row to its own preceding column-header section and enforce full dense grid consistency.
-  let paidSections=0,activePaidCol=-1,activeWidth=-1,hasPaidPrice=false;
-  for(const row of grid){
+  let paidSections=0,activePaidCol=-1,activeWidth=-1,hasPaidPrice=false,bodyHeader=null;
+  for(let rIdx=0;rIdx<grid.length;rIdx++){
+    const row=grid[rIdx],sec=rowSection[rIdx];
+    if(bodyHeader!==null&&bodyHeader!==rowGroup[rIdx]){
+      if(activePaidCol>=0&&!hasPaidPrice)return false;
+      activePaidCol=-1;bodyHeader=null;
+    }
+    if(sec==='tfoot')continue;
     const originCells=row.filter(c=>c&&c.origin);
     // A full-width label carries no price and leaves the column binding intact.
     // Never skip a partial span, inherited cell, tier header or merged price.
     const title=originCells[0];
+    if(otherMode.test(title?.text)||originCells.some(c=>/\bpaid\s*tier\b/i.test(c.text)&&otherMode.test(c.text)))return false;
     if(activePaidCol>=0&&originCells.length===1&&title.colspan>1&&title.colspan===activeWidth&&
        row.length===activeWidth&&title.rowspan===1&&/\p{L}/u.test(title.text)&&
-       !/\p{Sc}|\b(?:(?:free|unpaid|paid)(?:\s*tier)?|tier|batch|flex|priority|USD|N\/A)\b/iu.test(title.text))continue;
+       !/\p{Sc}|\b(?:(?:free|unpaid|paid)(?:\s*tier)?|tier|USD|N\/A)\b/iu.test(title.text)&&!otherMode.test(title.text))continue;
     const hasTh=originCells.some(c=>c.tag==='th');
     const hasExplicitColTh=originCells.some(c=>c.tag==='th'&&(c.scope==='col'||c.scope==='colgroup'));
     const allThOrEmptyTd=originCells.every(c=>c.tag==='th'?(c.scope!=='row'&&c.scope!=='rowgroup'):c.text==='');
-    const isColumnHeader=row.length>0&&hasTh&&(hasExplicitColTh||allThOrEmptyTd);
+    const hasTierLabel=originCells.some(c=>/\b(?:paid|unpaid|free)\s*tier\b/i.test(c.text));
+    // Google AI Studio often marks the first <tbody> data row ("Input price" | ... | "$3.00") with <th> cells.
+    const tbodyDataRow=sec==='tbody'&&activePaidCol>=0&&!hasExplicitColTh&&!hasTierLabel&&
+      (title?.scope==='row'||/\b(?:input|output|price|cost|caching|session time)\b/i.test(title?.text));
+    const isColumnHeader=hasTierLabel||hasTh&&!tbodyDataRow&&(sec==='thead'||hasExplicitColTh||allThOrEmptyTd);
     if(isColumnHeader){
       // Allow legitimate horizontal colspan on the header row itself, but never vertical rowspan bleeding from an earlier row.
       if(row.some(c=>c&&!c.rowOrigin)||!isDenseRow(row,row.length))return false;
       if(activePaidCol>=0&&!hasPaidPrice)return false;
+      bodyHeader=sec==='tbody'?rowGroup[rIdx]:null;
       activePaidCol=-1;activeWidth=row.length;hasPaidPrice=false;
       const matches=[];
       row.forEach((cell,idx)=>{
@@ -246,7 +288,8 @@ function validGoogleTable(table){
     if(!isDenseRow(row,activeWidth))return false;
     const cell=row[activePaidCol];
     if(!cell||cell.colspan>1)return false;
-    if(cell.origin&&cell.tag==='td'&&/(?:\$\s*\d|\bfree\b)/i.test(cell.text))hasPaidPrice=true;
+    const priceTag=cell.tag==='td'||(tbodyDataRow&&cell.tag==='th'&&!cell.scope);
+    if(cell.origin&&priceTag&&/(?:\$\s*\d|^free(?: of charge)?$)/i.test(cell.text))hasPaidPrice=true;
   }
   return paidSections>0&&(activePaidCol<0||hasPaidPrice);
 }
@@ -281,89 +324,141 @@ function isSeparatorRow(cols){
   return cols.length>0&&cols.every(c=>/^:?-{3,}:?$/.test(c));
 }
 
-function parsePriceTableHeader(headerLine){
+function parsePriceTableHeader(headerLine,{grouped=false,allowShortLongPairs=false}={}){
   const hCols=splitMarkdownRow(headerLine).map(c=>c.toLowerCase());
-  if(hCols.length<3||!/^model\b/.test(hCols[0]))return null;
-  const inCols=[],outCols=[];
-  for(let i=1;i<hCols.length;i++){
+  const modelCol=grouped?1:0;
+  if(hCols.length<modelCol+3||!/^model\b/.test(hCols[modelCol])||grouped&&hCols[0]!=='category')return null;
+  const plainIn=[],plainOut=[],shortIn=[],shortOut=[],longIn=[],longOut=[];
+  for(let i=modelCol+1;i<hCols.length;i++){
     const c=hCols[i];
-    const isCache=/\bcach(?:e[ds]?|ing)\b/.test(c);
-    const nonText=/\b(?:audio|speech|voice|images?|video|vision)\b/.test(c)&&!/\btext\b/.test(c);
+    const isCache=/\b(?:cach(?:e[ds]?|ing)|writes?)\b/.test(c);
     const hasIn=/\binput\b/.test(c),hasOut=/\boutput\b/.test(c);
-    if(isCache||nonText||(hasIn&&hasOut))continue;
-    if(hasIn)inCols.push(i);
-    if(hasOut)outCols.push(i);
+    if(isCache||nonTextPrice(c)||(hasIn&&hasOut)||(!hasIn&&!hasOut))continue;
+    if(otherMode.test(c))return null;
+    const isShort=/\bshort\b/.test(c),isLong=/\blong\b/.test(c);
+    if((isShort||isLong)&&(!allowShortLongPairs||isShort===isLong||!/\b(?:short|long)\s+context\b/.test(c)))return null;
+    if(hasIn)(isShort?shortIn:isLong?longIn:plainIn).push(i);
+    if(hasOut)(isShort?shortOut:isLong?longOut:plainOut).push(i);
   }
-  if(inCols.length!==1||outCols.length!==1||inCols[0]===outCols[0])return null;
-  return {inCol:inCols[0],outCol:outCols[0],colCount:hCols.length};
+  const header={modelCol,colCount:hCols.length,modality:hCols.indexOf('modality'),
+    mode:hCols.findIndex(c=>/^(?:(?:service |pricing )?(?:mode|tier)|speed)$/.test(c))};
+  if(plainIn.length===1&&plainOut.length===1&&!shortIn.length&&!shortOut.length&&!longIn.length&&!longOut.length)
+    return {...header,inCol:plainIn[0],outCol:plainOut[0]};
+  if(!plainIn.length&&!plainOut.length&&shortIn.length===1&&shortOut.length===1&&longIn.length===1&&longOut.length===1)
+    return {...header,inCol:shortIn[0],outCol:shortOut[0],longInCol:longIn[0],longOutCol:longOut[0]};
+  return null;
 }
 
+function standardTextRow(cols,hdr){
+  return (hdr.modality<0||/^text$/i.test(cols[hdr.modality]))&&
+    (hdr.mode<0||/^standard$/i.test(cols[hdr.mode]));
+}
+
+const pricePair=(a,b)=>/\$\s*\d/.test(a)&&/\$\s*\d/.test(b);
+const blankPair=(a,b)=>a==='-'&&b==='-';
+
 export function extractOpenAiRow(rawMd,modelId){
-  const md=String(rawMd??'').replace(/\r\n?/g,'\n');
+  const lines=String(rawMd??'').replace(/\r\n?/g,'\n').split('\n');
   const q=modelId.replace(/^openai\//i,'').trim().toLowerCase();
-  const headingMatch=/^### Standard pricing data[ \t]*$/m.exec(md);
-  if(!headingMatch)return {ok:false,reason:'NO_STANDARD_SECTION'};
-  const a=headingMatch.index,afterHead=a+headingMatch[0].length;
-  // Stop at the next heading of level 1..3 so Batch/Flex/Priority sections are never crossed.
-  const rest=md.slice(afterHead);
-  const nextHeading=rest.search(/^#{1,3}\s+/m);
-  const section=nextHeading<0?md.slice(a):md.slice(a,afterHead+nextHeading);
-  const rule=md.slice(Math.max(0,a-500),a).split('\n').filter(l=>l.includes('Long'));
-  const out=[];
+  let previous='',active=false,grouped=false,sawStandard=false;
   let h='',hdr=null,state='none';
-  for(const l of section.split('\n')){
-    if(!l.trim().startsWith('|')){state='none';h='';hdr=null;continue;}
+  const hits=[];
+  let rule=[],canReadRule=true;
+  for(const l of textPriceLines(lines)){
+    const s=l.trim();
+    if(!s){state='none';continue;}
+    const prev=previous;
+    previous=s;
+    if(/^#{1,3}\s/.test(s)||priceBoundary(s)){
+      // Grouped tables share their heading across service tiers. The tab label must be adjacent.
+      grouped=s==='### Grouped Pricing Table data';
+      active=grouped?/^Standard$/i.test(prev):s==='### Standard pricing data'&&!priceBoundary(prev);
+      if(active)sawStandard=true;
+      else rule=[];
+      canReadRule=!active&&!priceBoundary(s);
+      state='none';
+      continue;
+    }
+    if(/^Standard$/i.test(s)&&!canReadRule){rule=[];canReadRule=true;active=false;}
+    if(canReadRule&&s.includes('Long')&&!s.startsWith('|')&&!otherMode.test(s))rule.push(s);
+    if(!active)continue;
+    if(!s.startsWith('|')){state='none';continue;}
     const cols=splitMarkdownRow(l);
-    if(state==='none'||(cols.length>=2&&/^model\b/i.test(cols[0]))){
-      hdr=parsePriceTableHeader(l);
-      h=hdr?l:'';
+    const looksLikeHeader=grouped?/^category$/i.test(cols[0])&&/^model\b/i.test(cols[1]):/^model\b/i.test(cols[0]);
+    if(state==='none'||looksLikeHeader){
+      hdr=parsePriceTableHeader(l,{grouped,allowShortLongPairs:!grouped});
+      h=l;
       state=hdr?'expectSep':'skipTable';
       continue;
     }
     if(state==='expectSep'){
-      if(isSeparatorRow(cols)&&cols.length===hdr.colCount){state='rows';}
-      else{hdr=null;h='';state='skipTable';}
+      state=isSeparatorRow(cols)&&cols.length===hdr.colCount?'rows':'skipTable';
       continue;
     }
-    if(state!=='rows'||!hdr)continue;
-    if(isSeparatorRow(cols)){hdr=null;h='';state='skipTable';continue;}
-    if(cols.length!==hdr.colCount)continue;
-    if(cols[0].split('(')[0].trim().toLowerCase()!==q)continue;
-    if(!/\$\s*\d/.test(cols[hdr.inCol])||!/\$\s*\d/.test(cols[hdr.outCol]))continue;
-    out.push(h+'\n'+l);
+    if(state!=='rows')continue;
+    if(isSeparatorRow(cols)){state='skipTable';continue;}
+    if(cols.length!==hdr.colCount||!standardTextRow(cols,hdr))continue;
+    const label=/^([^()]+?)(?:\s*\(([^()]+)\))?$/.exec(cols[hdr.modelCol]);
+    if(!label||label[1].trim().toLowerCase()!==q)continue;
+    const qual=label[2]?.trim().toLowerCase()||'';
+    const category=grouped?stripHtml(cols[0]).toLowerCase():'';
+    if(otherMode.test(qual)||otherMode.test(category)||nonTextPrice(qual)||nonTextPrice(category)||grouped&&!category)continue;
+    const context=qual==='short context'||qual==='long context';
+    if(grouped&&qual&&!context)continue;
+    const a=cols[hdr.inCol],b=cols[hdr.outCol];
+    if(!pricePair(a,b)&&!(grouped&&qual==='long context'&&blankPair(a,b)))continue;
+    if(hdr.longInCol!==undefined){
+      const li=cols[hdr.longInCol],lo=cols[hdr.longOutCol];
+      if(!pricePair(li,lo)&&!blankPair(li,lo))continue;
+    }
+    hits.push({hdr,h,line:l,grouped,qual,category,context,rule});
   }
-  if(out.length===0)return {ok:false,reason:'NOT_FOUND'};
-  if(out.length>1)return {ok:false,reason:'AMBIGUOUS'};
-  return {ok:true,vendor:'openai',excerpt:[...rule,...out].join('\n')};
+  if(!sawStandard)return {ok:false,reason:'NO_STANDARD_SECTION'};
+  if(!hits.length)return {ok:false,reason:'NOT_FOUND'};
+  const [first,second]=hits;
+  if(hits.length===1&&first.context)return {ok:false,reason:'INCOMPLETE_CONTEXT_PAIR'};
+  if(hits.length>1&&!(hits.length===2&&first.grouped&&first.hdr===second.hdr&&
+    first.category===second.category&&first.context&&second.context&&first.qual!==second.qual))
+    return {ok:false,reason:'AMBIGUOUS'};
+  return {ok:true,vendor:'openai',excerpt:[...first.rule,first.h,...hits.map(x=>x.line)].join('\n')};
 }
 
 function parseTierRange(labelText){
-  const m=/\(([^)]+)\)/.exec(labelText);
+  const m=/\(([^()]+)\)\s*$/.exec(labelText);
   if(!m)return null;
-  const q=m[1].trim().toLowerCase();
-  const rm=/(<=|>=|≤|≥|<|>)\s*(\d+(?:\.\d+)?)\s*([km])\b/.exec(q);
-  if(!rm)return null;
-  const mult=rm[3]==='m'?1e6:1e3;
-  const threshold=Math.round(Number(rm[2])*mult);
-  if(!Number.isSafeInteger(threshold)||threshold<=0)return null;
-  const op=rm[1];
-  if(op==='<='||op==='≤')return {lo:0,hi:threshold};
+  const q=m[1].trim().toLowerCase().replace(/\s+/g,' ');
+  // Require a complete token interval. "over" inside another word or a request count is not a context tier.
+  const rm=/^(?:for prompts? )?(<=|>=|≤|≥|<|>|up to|over|above|at most|at least)\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?: ?([km]))?(?: (tokens?|prompts?|context(?: length)?))?$/.exec(q);
+  if(!rm||(!rm[3]&&!rm[4]))return null;
+  const d=parseExactDecimal(rm[2].replace(/,/g,''),{shiftExp:rm[3]==='m'?6:rm[3]==='k'?3:0});
+  if(!d||d.fracDigits||d.isZero)return null;
+  const threshold=Number(d.canonical),op=rm[1];
+  if(op==='<='||op==='≤'||op==='up to'||op==='at most')return {lo:0,hi:threshold};
   if(op==='<')return {lo:0,hi:threshold-1};
-  if(op==='>')return {lo:threshold+1,hi:Infinity};
-  if(op==='>='||op==='≥')return {lo:threshold,hi:Infinity};
-  return null;
+  if(op==='>'||op==='over'||op==='above')return {lo:threshold+1,hi:Infinity};
+  return {lo:threshold,hi:Infinity};
 }
 
 export function extractAnthropicRows(rawMd,modelId){
   const md=String(rawMd??'').replace(/\r\n?/g,'\n');
-  const norm=x=>x.toLowerCase().replace(/\[[^\]]*\]\([^)]*\)/g,'').replace(/\([^)]*\)/g,'').replace(/[^a-z0-9]+/g,' ').trim();
+  const norm=x=>{
+    let name='',depth=0;
+    for(const c of x){
+      if(c==='(')depth++;
+      else if(c===')'){if(!depth)return '';depth--;}
+      else if(!depth)name+=c;
+    }
+    return depth?'':name.toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+  };
   const q=norm(modelId.replace(/^anthropic\//i,''));
   const headingMatch=/^## Model pricing[ \t]*$/m.exec(md);
   if(!headingMatch)return {ok:false,reason:'NO_MODEL_PRICING_SECTION'};
   const a=headingMatch.index,afterHead=a+headingMatch[0].length;
   const rest=md.slice(afterHead);
   const nextHeading=rest.search(/^#{1,2}\s+/m);
-  const ls=(nextHeading<0?md.slice(a):md.slice(a,afterHead+nextHeading)).split('\n');
+  const ls=[...textPriceLines((nextHeading<0?md.slice(a):md.slice(a,afterHead+nextHeading)).split('\n'))];
+  const boundary=ls.findIndex(priceBoundary);
+  if(boundary>=0)ls.length=boundary;
   let sawModelHeader=false,sawValidHeader=false;
   let curH='',hdr=null,state='none';
   const hits=[];
@@ -388,9 +483,9 @@ export function extractAnthropicRows(rawMd,modelId){
     }
     if(state!=='rows'||!hdr)continue;
     if(isSeparatorRow(cols)){hdr=null;curH='';state='skipTable';continue;}
-    if(cols.length!==hdr.colCount)continue;
-    if(!/\$\s*\d/.test(cols[hdr.inCol])||!/\$\s*\d/.test(cols[hdr.outCol]))continue;
-    if(q.length&&norm(cols[0])===q)hits.push({h:curH,line:l});
+    if(cols.length!==hdr.colCount||!standardTextRow(cols,hdr)||otherMode.test(cols[0])||nonTextPrice(cols[0]))continue;
+    if(!pricePair(cols[hdr.inCol],cols[hdr.outCol]))continue;
+    if(q.length&&norm(cols[0])===q)hits.push({hdr,h:curH,line:l,label:cols[0]});
   }
   if(!sawModelHeader)return {ok:false,reason:'NO_TABLE_HEADER'};
   if(!sawValidHeader)return {ok:false,reason:'INVALID_TABLE_HEADER'};
@@ -406,7 +501,7 @@ export function extractAnthropicRows(rawMd,modelId){
   };
   // Multiple rows are only accepted when their parsed context-window intervals are mutually disjoint.
   if(hits.length>1){
-    const ranges=hits.map(item=>parseTierRange(item.line.split('|')[1]||''));
+    const ranges=hits.map(item=>item.hdr===hits[0].hdr&&parseTierRange(item.label));
     if(ranges.some(r=>!r))return {ok:false,reason:'AMBIGUOUS',excerpt:formatHits().join('\n')};
     const sorted=[...ranges].sort((x,y)=>x.lo-y.lo||x.hi-y.hi);
     for(let i=1;i<sorted.length;i++){
@@ -600,6 +695,31 @@ function parseModelsDevCost(cost,provider,matchedId,url){
     return {ok:false,reason:'INVALID_CACHE_PRICING',source:'models-dev',matchedId:provider+'/'+matchedId,url};
   const r=rRes.value,w=wRes.value;
   const rule={rates:[u,r,w,o]};
+  const unsupported={ok:false,reason:'UNSUPPORTED_TIERS',source:'models-dev',matchedId:provider+'/'+matchedId,url};
+  if(Object.hasOwn(cost,'tiers')&&!Array.isArray(cost.tiers))return unsupported;
+  if(cost.tiers?.length){
+    // A distinct reasoning price cannot be represented in the single output column.
+    if(cost.reasoning!=null&&parseModelsDevRate(cost.reasoning)!==o)return unsupported;
+    let above=Infinity;
+    for(const t of cost.tiers){
+      if(!plainObject(t)||!plainObject(t.tier)||t.tier.type!=='context')return unsupported;
+      const raw=t.tier.size,size=unwrapJsonNumber(raw);
+      if(!Number.isSafeInteger(size)||size<=0||typeof raw==='object'&&!/^\d+$/.test(raw[RAW_DEC]))return unsupported;
+      above=Math.min(above,size);
+    }
+    rule.above=above;
+    rule.long=null;
+    const t=cost.tiers[0];
+    if(cost.tiers.length===1&&Object.keys(t.tier).every(k=>k==='type'||k==='size')&&
+       Object.keys(t).every(k=>['tier','input','output','cache_read','cache_write','reasoning'].includes(k))){
+      const lu=parseModelsDevRate(t.input),lo=parseModelsDevRate(t.output);
+      const lr=parseOptionalModelsDev(t,'cache_read'),lw=parseOptionalModelsDev(t,'cache_write');
+      // The long table must provide its own cache prices. Missing prices only block requests using that column.
+      if(lu!==null&&lo!==null&&!lr.invalid&&!lw.invalid&&(t.reasoning==null||parseModelsDevRate(t.reasoning)===lo))
+        rule.long=[lu,lr.value,lw.value,lo];
+    }
+    return {ok:true,source:'models-dev',url,matchedId:provider+'/'+matchedId,rule};
+  }
   if(Object.hasOwn(cost,'context_over_200k')&&cost.context_over_200k!==undefined&&cost.context_over_200k!==null){
     rule.above=200000;
     const hi=cost.context_over_200k;

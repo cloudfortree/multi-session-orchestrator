@@ -1,8 +1,9 @@
 {
-  "revision": "2026-12-20-standard-r2",
+  "revision": "2026-12-28-standard-r1",
   "sources": [
     "https://developers.openai.com/api/docs/pricing.md",
     "https://developers.openai.com/api/docs/models/",
+    "https://developers.openai.com/api/docs/models/gpt-6.2-cyber.md",
     "https://developers.openai.com/api/docs/changelog.md",
     "https://community.openai.com/t/20-price-reduction-for-gpt-5-6-sol-api-codex-credits-and-chatgpt-work/1391726",
     "https://aistudio.google.com/docs/pricing.md",
@@ -14,6 +15,7 @@
     "https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-argon/",
     "https://cloud.google.com/model-garden/pricing",
     "https://platform.claude.com/docs/en/about-claude/pricing.md",
+    "https://platform.claude.com/docs/en/about-claude/models/overview.md",
     "https://platform.claude.com/docs/en/about-claude/model-deprecations.md",
     "https://www.anthropic.com/news/3-5-models-and-computer-use",
     "https://www.anthropic.com/news/claude-3-family",
@@ -50,6 +52,7 @@
     "1531": "gemini-4-hydrogen",
     "1534": "gemini-4-neon",
     "1535": "gemini-4-neon",
+    "1556": "gemini-helium",
     "1562": "gemini-helium",
     "1667": "gemini-pro-orchestrator",
     "1669": "gemini-flash-worker-agy",
@@ -57,6 +60,7 @@
     "gemini-helium-medium": "gemini-helium",
     "gemini-helium-high": "gemini-helium",
     "gemini-helium-xhigh": "gemini-helium",
+    "gemini-helium-tiered-high": "gemini-helium",
     "gemini-helium-tiered-xhigh": "gemini-helium",
     "gemini-4-hydrogen-low": "gemini-4-hydrogen",
     "gemini-4-hydrogen-medium": "gemini-4-hydrogen",
@@ -74,6 +78,16 @@
     "gemini-4-argon-medium": "gemini-4-argon",
     "gemini-4-argon-high": "gemini-4-argon",
     "gemini-4-argon-xhigh": "gemini-4-argon",
+    "claude-opus-5-6-low": "claude-opus-5-6",
+    "claude-opus-5-6-medium": "claude-opus-5-6",
+    "claude-opus-5-6-high": "claude-opus-5-6",
+    "claude-opus-5-6-xhigh": "claude-opus-5-6",
+    "claude-opus-5-6-max": "claude-opus-5-6",
+    "claude-sonnet-5-6-low": "claude-sonnet-5-6",
+    "claude-sonnet-5-6-medium": "claude-sonnet-5-6",
+    "claude-sonnet-5-6-high": "claude-sonnet-5-6",
+    "claude-sonnet-5-6-xhigh": "claude-sonnet-5-6",
+    "claude-sonnet-5-6-max": "claude-sonnet-5-6",
     "claude-opus-5-5-low": "claude-opus-5-5",
     "claude-opus-5-5-medium": "claude-opus-5-5",
     "claude-opus-5-5-high": "claude-opus-5-5",
@@ -82,7 +96,24 @@
     "claude-sonnet-5-5-low": "claude-sonnet-5-5",
     "claude-sonnet-5-5-medium": "claude-sonnet-5-5",
     "claude-sonnet-5-5-high": "claude-sonnet-5-5",
+    "claude-sonnet-5-5-xhigh": "claude-sonnet-5-5",
     "claude-sonnet-5-5-max": "claude-sonnet-5-5",
+    "claude-opus-5.6": "claude-opus-5-6",
+    "claude-sonnet-5.6": "claude-sonnet-5-6",
+    "claude-opus-5.5": "claude-opus-5-5",
+    "claude-sonnet-5.5": "claude-sonnet-5-5",
+    "claude-haiku-5.5": "claude-haiku-5-5",
+    "claude-fable-5.2": "claude-fable-5-2",
+    "claude-mythos-5.2": "claude-mythos-5-2",
+    "claude-fable-5.1": "claude-fable-5-1",
+    "claude-mythos-5.1": "claude-mythos-5-1",
+    "claude-opus-4.8": "claude-opus-4-8",
+    "claude-opus-4.7": "claude-opus-4-7",
+    "claude-opus-4.6": "claude-opus-4-6",
+    "claude-opus-4.5": "claude-opus-4-5",
+    "claude-sonnet-4.6": "claude-sonnet-4-6",
+    "claude-sonnet-4.5": "claude-sonnet-4-5",
+    "claude-haiku-4.5": "claude-haiku-4-5",
     "gemini-4-hydrogen-tiered-high": "gemini-4-hydrogen",
     "gemini-4-hydrogen-tiered-xhigh": "gemini-4-hydrogen",
     "gemini-4-argon-trial": "gemini-4-argon",
@@ -356,6 +387,22 @@
         0.75
       ]
     },
+    "gpt-6.3-astra-law": {
+      "rates": [
+        8,
+        0.4,
+        10,
+        40
+      ],
+      "above": 272000,
+      "long": [
+        16,
+        0.8,
+        20,
+        60
+      ],
+      "until": "2027-03-31T00:00:00Z"
+    },
     "gemini-3.7-flash": {
       "rates": [
         0.75,
@@ -382,7 +429,7 @@
     ],
     "gpt-5.6-luna": [
       {"rates":[1,0.1,1.25,6],"above":272000,"long":[2,0.2,2.5,9]},
-      {"since":"2026-07-30T00:00:00Z","rates":[0.2,0.02,0.25,1.2],"above":272000,"long":[0.4,0.04,0.5,1.7999999999999998]}
+      {"since":"2026-07-30T00:00:00Z","rates":[0.2,0.02,0.25,1.2],"above":272000,"long":[0.4,0.04,0.5,1.8]}
     ],
     "gpt-5.5": [{"rates":[5,0.5,null,30],"above":272000,"long":[10,1,null,45]}],
     "gpt-5.5-pro": [{"rates":[30,null,null,180],"above":272000,"long":[60,null,null,270]}],
@@ -434,6 +481,7 @@
     "gpt-5.1-chat-latest": [{"rates":[1.25,0.125,null,10]}],
     "gpt-5-chat-latest": [{"rates":[1.25,0.125,null,10]}],
     "chat-latest": [{"rates":[5,0.5,null,30]}],
+    "gpt-6.2-cyber": [{"rates":[40,2,50,200],"above":272000,"long":[80,4,100,300]}],
     "gpt-6-cyber": [{"rates":[20,2,25,100],"above":272000,"long":[40,4,50,150]}],
     "gpt-5.6-cyber": [{"rates":[12.5,1.25,15.625,75],"above":272000,"long":null}],
     "gpt-5.5-cyber-preview": [{"rates":[12.5,1.25,null,75],"above":272000,"long":null}],
@@ -480,6 +528,8 @@
     "claude-mythos-5-1": [{"rates":[10,0.25,12.5,50]}],
     "claude-fable-5": [{"rates":[10,1,12.5,50]}],
     "claude-mythos-5": [{"rates":[10,1,12.5,50]}],
+    "claude-opus-5-6": [{"rates":[4,0.2,5,20]}],
+    "claude-sonnet-5-6": [{"rates":[2,0.1,2.5,10]}],
     "claude-opus-5-5": [{"rates":[4,0.2,5,20]}],
     "claude-sonnet-5-5": [{"rates":[2,0.1,2.5,10]}],
     "claude-haiku-5-5": [{"rates":[0.1,0.01,0.125,0.5],"above":100000,"long":[0.5,0.05,0.625,2.5]}],

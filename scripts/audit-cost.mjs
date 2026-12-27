@@ -1005,6 +1005,11 @@ async function audit(opt) {
     }
     if(r.accessMode)observedAccessModes.add(r.accessMode);
     const {uncached,read,write,output,thinking}=r,input=uncached+read+write;
+    // All token counters are non-negative subsets of raw. Check before adding to any ledger.
+    if(!Number.isSafeInteger(total.raw+input+output)){
+      warn('tokenCountOverflow:'+where);
+      continue;
+    }
     const priceAt=r.time??opt.at;
     let p=!r.modelConflict&&versions?versions.findLast(v=>v.ts<=priceAt):null;
     const long=p?.above!=null&&input>p.above;
@@ -1201,6 +1206,8 @@ async function audit(opt) {
   const notes=[...hints].map(([k,x])=>k+':count='+x.count+':first='+x.first);
   if(Object.values(fetchedApiInfo).some(v=>v.baseOnly))
     notes.unshift('baseOnlyEstimate:unresolved API overrides may change the price. See pricing.fetched');
+  if(accessMode!=='api'&&opt.accessMode!=='api'&&selected.some(s=>s.kind==='codex'&&s.totals.long>0&&s.totals.api>s.totals.base))
+    notes.unshift('codexLoginNoLongMultiplier:For Codex signed in with ChatGPT, use baseUsd/baseEquivalent for comparison. The apiUsd long-context surcharge applies only to API billing.');
   if(prices.pricingMeta.provisional)notes.push('provisionalApiPricing:verify against official vendor pricing.md before formal billing or gate binding');
 
   return {
@@ -1301,6 +1308,7 @@ try {
       if(out.length>14000){
         const {schemaVersion,mode,ok,totals,billing,pricing,coldThreshold,reference,sessionCount,candidateCount,projectCount,warningCount,warnings,details}=summary;
         out=encode({schemaVersion,mode,ok,totals,billing,pricing,coldThreshold,reference,sessionCount,candidateCount,projectCount,warningCount,
+          ...(summary.notes?.[0]?.startsWith('codexLoginNoLongMultiplier:')?{noteCount:summary.noteCount,notes:[summary.notes[0]]}:{}),
           warnings:(warnings||[]).slice(0,4).map(w=>w.slice(0,512)),truncated:true,details});
       }
     }

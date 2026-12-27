@@ -48,10 +48,11 @@ node scripts/audit-cost.mjs --source "ag:$parent,ag:$peer,codex:$thread" --from 
 - **统一来源选择器**：`--source` 与清单 `sources` 统一采用 `<kind>:<id>` 形式，既可选择内建本机读取器（`ag:<uuid>` 与 `codex:<uuid>`；平铺清单与命令行接受完整 UUID 或至少 8 位唯一前缀，歧义改全 ID；分组清单须完整 UUID），也可引用 `records` 中已声明的通用记录来源。`exclude` 接受 `<kind>:<id>` 完整标识数组。同一物理记录文件不可重复传入。
 - **通用记录输入（`--records` / 清单 `records`）**：不限于 Antigravity 与 Codex，只要具备价表或显式开启查价，任何客户端或 API 日志都可计量。`--records` 可重复传入 `.json`、`.jsonl`、`.jsonl.zst` 或 `-`（标准输入，支持单对象、JSON 数组与 JSONL）；正式文件来源会在 `scope.recordSources` 中固化 `format` 与规范化路径 SHA-256（不含本机路径原文，仍支持滚动追加）。通过 `--format` 或清单项的 `format` 显式声明字段语义（避免混用含缓存与不含缓存的输入计数）：
   - `standard`（默认）使用互斥四元组 `uncached`、`read`（默认 0）、`write`（默认 0）、`output` 与可选 `thinking`。若同一对象显式写全四项，允许单独附带整数 `input_tokens`，其值须等于 `uncached` 或 `uncached + read + write`。该附注只用于核对。混入其他厂商计数字段、附注与四元组不符、计量字段残缺或 `model` 与 `usage.model` 冲突时告警。
-  - `openai`：适配 OpenAI Responses API（含 `response` 包装及 `id / created_at / usage`）与 Chat Completions API（`prompt_tokens` / `completion_tokens` / `created` 秒级时间戳及其 `*_details`），拒绝同语义字段冲突与残缺计量行。
+  - `openai` 适配 OpenAI Responses API（含 `response` 包装及 `id / created_at / usage`）与 Chat Completions API（`prompt_tokens` / `completion_tokens` / `created` 秒级时间戳及其 `*_details`）。`input_tokens_details` 内的 `cache_write_tokens` 可由同一份 `cache_write_tokens_details` 中的 `ttl_30m_tokens` 和 `ttl_12h_tokens` 求和恢复，缺一项按零计。每份明细独立校验，写入总数与各档计数须一致。正数 12 小时写入计入用量并触发 `openai12hCacheWrite` 告警，避免按 30 分钟写价正式结算。
   - `anthropic` 适配 Anthropic Messages API 与含 `message.usage` 的客户端日志。`input_tokens` 为未缓存输入，另加 `cache_read_input_tokens` 与 `cache_creation_input_tokens`。省略写入总数时，可用 `cache_creation` 中的 `ephemeral_5m_input_tokens` 和 `ephemeral_1h_input_tokens` 求和，缺一项按 0 计。未知明细不能用于推算，提供总数时须与明细和一致。正数的 1 小时写入仍计入用量，并触发 `anthropic1hCacheWrite` 告警，避免按默认短期价正式结算。
-  - `gemini`：适配 Google Gemini API `usageMetadata` / `usage_metadata`（含 `response` 包装及 `responseId / createTime`），独立校验 `cachedContentTokenCount + cacheWriteTokenCount <= promptTokenCount` 并加 `toolUsePromptTokenCount`，输出为 `candidatesTokenCount + thoughtsTokenCount` 并校验 `totalTokenCount`。
-- **响应时间与写盘时间**　若内层响应同时包含可校验的用量和生成时间，以该时间去重、筛选时间窗、选择 `since` 版本并确定 `meteredThrough`。支持 OpenAI 的 `response.created_at` 或 `response.created`、Anthropic 的 `message.created_at`、Gemini 的 `response.createTime` 或 `response.create_time`。外层 `timestamp / time` 可记录写盘时刻。两组分别校验，非法时间或同组冲突仍告警并拒收该行。仅有内层时间而用量全在外层时，所有时间仍须一致。`standard` 以及同 ID 副本之间仍严格核对计量时刻。
+  - `gemini` 适配 Google Gemini `generateContent`（`usageMetadata` / `usage_metadata`）与 Interactions API（`interaction.usage` / `usage`，含 `total_input_tokens`、`total_cached_tokens`、`total_cache_write_tokens`、`total_output_tokens`、`total_thought_tokens`、`total_tool_use_tokens`、`total_tokens`）。每个用量对象只用一套字段，多个副本须独立解析且计数一致。先校验 `cached + write <= prompt` 再加工具输入，合并输出与思考并校验总数。Interactions 省略输出量时须有总数可核对。
+- **计数精度**　用量字段、单笔合计与累计 Token 数均须为非负安全整数。累计溢出触发 `tokenCountOverflow` 并跳过该笔，报告为部分结果。
+- **响应时间与写盘时间**　若内层响应同时包含可校验的用量和生成时间，以该时间去重、筛选时间窗、选择 `since` 版本并确定 `meteredThrough`。支持 OpenAI 的 `response.created_at` 或 `response.created`、Anthropic 的 `message.created_at`、Gemini 的 `response.createTime` / `response.create_time` 与 Interactions API 的 `interaction.created` / `created_at`。外层 `timestamp / time` 可记录写盘时刻。两组分别校验，非法时间或同组冲突仍告警并拒收该行。仅有内层时间而用量全在外层时，所有时间仍须一致。`standard` 以及同 ID 副本之间仍严格核对计量时刻。
 - **无时间戳快算**：快速试算单笔或多笔通用记录时，可省略记录中的 `timestamp`（价格生效日按 `--at` 或当前 UTC 时间选取）；若同时指定 `--from / --to` 或分组时间窗，缺时间戳的记录不会静默入账而触发 `missingTimestamp` 告警。只要实际入账记录中包含任意无时间戳请求，报告即置 `scope.timeless: true` 与 `meteredThrough: null`，允许快算出数但不可用于正式门禁绑定。
 - **`--turns` 与时间窗**：`--turns` / 清单 `turns` 匹配任意支持 `turn / rootTurn` 字段的来源（如 `codex` 与带轮次标识的通用记录；`ag` 来源无 Turn 字段，不可单独配合 `--turns`，混合来源分组中 `ag` 仅受来源与时间窗约束）。时间统一向下截断至毫秒并按带时区的左闭右开区间筛选，命令行时间覆盖清单，来源合并去重。
 
@@ -80,6 +81,7 @@ node scripts/audit-cost.mjs --source "ag:$parent,ag:$peer,codex:$thread" --from 
    - 后续在同一接入方式下再次报账时，不再每次重复整段免责套话（例如反复粘贴“均为 Standard API 参考标价等效，非订阅实扣”），只需在数字、表头或括号中用“等效”“标价等效”或“实扣”等简短修饰标明性质。
 3. **跟踪接入/登录方式变化**：
    - 仅关注 **API 接入** 与 **订阅登录** 之间是否发生切换或混用，不因订阅内的账号切换或套餐档位变化反复展开解释；
+   - **订阅登录态 Codex 使用平价口径**　经 ChatGPT 登录的 Codex 全模型免长上下文倍率，开销复盘与预算预估均以 `baseUsd` / `baseEquivalent` 为平价基准，勿将 `apiUsd` 或 `apiUsd − baseUsd` 报成登录态加价。非 API 模式下，若同一 `codex` 来源有长上下文请求且 API 阶梯总价高于平价，`notes` 首项会提示 `codexLoginNoLongMultiplier`。提示不推断登录方式，也不参与 `scopeDigest`，整份报告的 `reportDigest` 仍覆盖提示。
    - 一旦发生 API 与订阅之间的切换，或同一统计范围内同时包含 API 实付与订阅登录，须显式说明该变化并分列口径，不得把等效标价与 API 实付混成单一实扣。可在命令行或清单显式传入 `--access-mode api | subscription | mixed`（或记录级 `accessMode`）让报告的 `billing.accessMode` 如实反映，未提供时保持 `unknown`，绝不凭套餐名反猜。
 
 ## 审查独立核算
@@ -150,7 +152,7 @@ Codex 优先 `token_usage_record.payload.usage` 与该笔 `model`，旧记录回
 
 - **Antigravity 与 Anthropic** 的 `input_tokens` 单独给 U，另外加缓存读和缓存写。AG 本地日志 `output_tokens` 是合计，DB 有分项用 V+T，缺分项时保留 O，`unknownSplit` 计笔数，`knownThinking` 给已知小计，T 与 V 总计为 `null`。Anthropic Messages API 的 `output_tokens` 不拆思考量，T 与 V 保持 `null`。
 - **Codex 与 OpenAI API** 的 `input_tokens` / `prompt_tokens` 是总输入 I，含缓存读（`cached_input_tokens` / `*_details.cached_tokens`），按当前记录结构将非重叠 `cache_write_input_tokens` 也从普通输入中分出，`U = I − R − W`。`output_tokens` / `completion_tokens` 已含推理输出。用 `total_tokens = I + O` 核对。
-- **Google Gemini API** 的 `promptTokenCount` 含 `cachedContentTokenCount`，另含可选 `toolUsePromptTokenCount`，故 `U = prompt + toolUse − R − W`；`candidatesTokenCount` 与 `thoughtsTokenCount` 分开给出，合并输出 `O = candidates + thoughts`，并以 `totalTokenCount` 校核。
+- **Google Gemini API** 的 `generateContent`（`promptTokenCount`）与 Interactions API（`total_input_tokens`）输入均含缓存读（`cachedContentTokenCount` / `total_cached_tokens`），另含可选工具输入（`toolUsePromptTokenCount` / `total_tool_use_tokens`），故 `U = prompt + toolUse − R − W`；输出与思考分开给出（`candidatesTokenCount / total_output_tokens` 与 `thoughtsTokenCount / total_thought_tokens`），合并输出 `O = candidates + thoughts`，并以 `totalTokenCount / total_tokens` 校核。
 - `raw = U + R + W + O`，`V = O − T`。缓存读命中率用 `R / (U + R + W)`。已知缓存仍有读取成本，观察长会话要同时看每轮负担、调用次数、冷启动和延迟。
 - `scripts/prices.json`（及可选 `--extra-prices` / `--rate`）按模型、别名与 `since` 的 UTC 生效点取价，四列顺序为 U/R/W/O，单位 USD/百万，支持至多 24 位无损十进制单价（超精度或数值下溢直接拒绝）。`baseUsd = Σ(U·pU + R·pR + W·pW + O·pO) / 10⁶`。`apiUsd` 按每笔 I 与该模型 `above` 比较，严格大于才整笔换成 `long` 四价，含缓存。无阶梯沿用标准价。报告保留 10 位展示金额 `baseUsd / apiUsd` 与无损精确十进制字符串 `baseUsdExact / apiUsdExact`（门禁按精确值比较）。`longMultiplier = apiUsd / baseUsd`，混合会话不能整段乘倍数。
 - 价表按 Standard 文本 Token 参考价，不含工具、税、地区、批处理、加速、额外服务等。写入按短期参考价模拟（OpenAI 30 分钟、Claude 5 分钟、Gemini 4 按生效日），实际 TTL 不同用 `--prices` 或 `--extra-prices` 载入对应价表。版本和历史日期须匹配，未知模型仅列已定价小计，整账美元及等效量置空。枚举映射需由同版带名请求复核，工具档位名不能当作计价型号。
@@ -172,12 +174,12 @@ node scripts/audit-cost.mjs --manifest scope.json --model-factor gpt-6.3-astra=1
 
 ## 查证费率
 
-**先查内置价表，缺价再按需联网。** 当前内置 `scripts/prices.json`（版本 `2026-12-20-standard-r2`，共 110 个定价模型与 104 个别名）已优先覆盖 **OpenAI、Anthropic、Google Gemini** 三家主流与历史型号：
+**先查内置价表，缺价再按需联网。** 当前内置 `scripts/prices.json`（版本 `2026-12-28-standard-r1`，共 113 个定价模型与 133 个别名）已优先覆盖 **OpenAI、Anthropic、Google Gemini** 三家主流与历史型号：
 
-| 厂商 | 内置覆盖范围（`2026-12-20-standard-r2`） | 本机速查命令 |
+| 厂商 | 内置覆盖范围（`2026-12-28-standard-r1`） | 本机速查命令 |
 | --- | --- | --- |
-| OpenAI（63 项） | `gpt-6.3 / 6.2 / 6.1 / 6`（含 `astra / sol / terra / luna / cyber`）、`gpt-5.6`–`5`（含 `-codex / -mini / -nano / -pro / -chat-latest / -cyber`）、`gpt-4.5 / 4.1 / 4o / 4 / 3.5`、`o1 / o3 / o4-mini`（含 `-pro / -deep-research`）、`codex-mini-latest`、`computer-use-preview`、`chat-latest` | `node scripts/audit-cost.mjs --list-prices --vendor openai` |
-| Anthropic（27 项） | `claude-opus / sonnet / haiku` 5.5、5、4.8–4、3.7、3.5、3 及 `claude-fable / mythos` 5–5.2（含快照与思考档别名） | `node scripts/audit-cost.mjs --list-prices --vendor anthropic` |
+| OpenAI（64 项） | `gpt-6.3 / 6.2 / 6.1 / 6`（含 `astra / sol / terra / luna / cyber`）、`gpt-5.6`–`5`（含 `-codex / -mini / -nano / -pro / -chat-latest / -cyber`）、`gpt-4.5 / 4.1 / 4o / 4 / 3.5`、`o1 / o3 / o4-mini`（含 `-pro / -deep-research`）、`codex-mini-latest`、`computer-use-preview`、`chat-latest` | `node scripts/audit-cost.mjs --list-prices --vendor openai` |
+| Anthropic（29 项） | `claude-opus / sonnet / haiku` 5.6、5.5、5、4.8–4、3.7、3.5、3 及 `claude-fable / mythos` 5–5.2（含快照、点号与思考档别名） | `node scripts/audit-cost.mjs --list-prices --vendor anthropic` |
 | Google Gemini（20 项） | `gemini-4`（`neon / hydrogen / carbon / argon`）、`gemini-helium`、`gemini-3.8 / 3.7 / 3.6 / 3.5 / 3.1 / 3`、`gemini-2.5`、`gemini-2.0`（含思考档与枚举别名） | `node scripts/audit-cost.mjs --list-prices --vendor gemini` |
 
 **不要通读整份 `scripts/prices.json`。** 用 `--list-prices` 可离线查看当前加载的完整模型列表。当前主流原厂模型目录接口（如 OpenAI `/v1/models`、Anthropic `/v1/models`、Gemini `/v1beta/models`）不返回美元单价。只有目标型号不在内置表或指定价表中时，才按需下载免费公开 JSON 目录与官方 `.md` 文档。脚本在本地匹配型号，查询不附带会话 ID、路径、提示词或内部路由标签。
@@ -203,7 +205,9 @@ node scripts/lookup-price.mjs my-new-model --api both --emit-overlay overlay.jso
 | 免费 API · OpenRouter（首选） | [openrouter.ai/api/v1/models](https://openrouter.ai/api/v1/models) | 免鉴权 JSON，单价为 **USD/单 Token**。脚本换算为 USD/百万，拒绝非法或动态基础价，缺缓存列保持 `null` |
 | 免费 API · `models.dev`（备选） | [models.dev/api.json](https://models.dev/api.json) | 跨厂商结构化兜底（**USD/百万 Token**，须回官方定稿） |
 
-官方表格只提供核价摘录。OpenAI 和 Anthropic 表中即使有音频、图像等专用列，也须能唯一定位普通或文本输入、输出价格。Google 每个付费区段都需有自己的价格证据，整行跨列的分类文字可保留，跨越付费列的合并价格仍拒收。
+官方表格只提供核价摘录。OpenAI 和 Anthropic 表中即使有音频、图像等专用列，也须能唯一定位普通或文本输入、输出价格。OpenAI 的 Standard 分组价须在同表同类别内配对短、长上下文行，长档双横线保留为缺价。Anthropic 的多档区间须来自同表且互不重叠。Google 每个付费区段都需有自己的价格证据，整行跨列的分类文字可保留，跨越付费列的合并价格仍拒收。
+
+`models.dev` 优先读取 `cost.tiers` 的上下文门槛，仅在缺少该字段或数组为空时回退到 `context_over_200k`。单档长上下文使用该档明示的费率，缺失的缓存列保留为 `null`。多档或带未知条件时，仅保留可核对的最低门槛，超过该门槛的请求保持未定价。未知阶梯类型、非法门槛或基础输出与推理单价不同的阶梯规则拒收。
 
 OpenRouter 覆写含无法计算的条件时，若有明确门槛，超过最低门槛的请求保持未定价（`long: null`）。若新条件缺少门槛、值为非空标量或标量列表，且至少一项覆写单价有效，`--fetch-missing` 优先尝试其他目录，仍无可用规则时才采用基础价估算。此时 `pricing.fetched[型号]` 同时标记 `baseOnly: true` 和 `unsupportedOverride: true`，并在 `notes` 提醒。此类基础估价不能通过 `--emit-overlay` 导出。无门槛时段价、畸形门槛或非法单价不能触发该估算。所有联网补价仍为临时价。
 

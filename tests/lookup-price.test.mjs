@@ -6,7 +6,8 @@ import {fileURLToPath} from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import {sanitizeModelId,resolveEndpoints,extractGoogleTable,extractOpenAiRow,extractAnthropicRows} from '../scripts/lookup-price.mjs';
+import {sanitizeModelId,resolveEndpoints,extractGoogleTable,extractOpenAiRow,extractAnthropicRows,
+  lookupPublicApi,parseJsonPreserveDecimals} from '../scripts/lookup-price.mjs';
 
 const cli=fileURLToPath(new URL('../scripts/lookup-price.mjs',import.meta.url));
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'lookup-price-test-'));
@@ -592,4 +593,251 @@ test('sanitizeModelId and endpoint URL validator reject malformed IDs and non-HT
   for(const bad of ['','../etc','bad model','a//b','x?secret=1'])assert.throws(()=>sanitizeModelId(bad));
   assert.throws(()=>resolveEndpoints({openrouter:'http://example.com/models.json'}),/non-HTTPS/);
   assert.equal(resolveEndpoints({openrouter:'http://127.0.0.1:9999/m.json'}).openrouter,'http://127.0.0.1:9999/m.json');
+});
+
+test('live-shape official layouts: Google tbody th rows, OpenAI short/long and grouped standard tables, Anthropic prose tiers and nested links',()=>{
+  const googleTbodyTh=`## Gemini Helium {#gemini-helium}
+Standard
+<table>
+<thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>
+<tbody>
+<tr><th>Input price</th><th>Free of charge</th><th>$1.50</th></tr>
+<tr><td>Output price</td><td>Free of charge</td><td>$7.50</td></tr>
+</tbody>
+</table>`;
+  assert.equal(extractGoogleTable(googleTbodyTh,'gemini-helium').ok,true);
+  // A tbody row with a Free/Paid Tier label still starts a new section header and rejects a preceding section with no price.
+  const googleEmptyPaid=`## Gemini Empty {#gemini-empty}
+Standard
+<table>
+<thead><tr><th>Feature</th><th>Paid Tier</th></tr></thead>
+<tbody>
+<tr><th>Label</th><th>N/A</th></tr>
+<tr><th>Feature</th><th>Free Tier</th></tr>
+<tr><td>Input</td><td>$1.00</td></tr>
+</tbody>
+</table>`;
+  assert.equal(extractGoogleTable(googleEmptyPaid,'gemini-empty').reason,'INCOMPLETE_STANDARD_TABLE');
+
+  const openaiDualAndGrouped=`For models with **Long** rates, above 272,000 input tokens Long rates apply.
+### Standard pricing data
+| Model | Short context input | Short context output | Short context cached input | Short context 30m write | Long context input | Long context output | Long context cached input | Long context 30m write |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gpt-6.3-astra | $8.00 | $40.00 | $0.40 | $10.00 | $16.00 | $60.00 | $0.80 | $20.00 |
+
+Standard
+
+### Grouped Pricing Table data
+| Category | Model | Input | Output | Cached input | 30m write |
+| --- | --- | --- | --- | --- | --- |
+| Cyber | gpt-6.2-cyber (short context) | $40.00 | $200.00 | $2.00 | $50.00 |
+| Cyber | gpt-6.2-cyber (long context) | $80.00 | $300.00 | $4.00 | $100.00 |
+| Cyber | gpt-5.6-cyber (short context) | $12.50 | $75.00 | $1.25 | $15.625 |
+| Cyber | gpt-5.6-cyber (long context) | - | - | - | - |
+
+Fast
+
+### Grouped Pricing Table data
+| Category | Model | Input | Output | Cached input |
+| --- | --- | --- | --- | --- |
+| Cyber | gpt-fast-only (short context) | $80.00 | $400.00 | $4.00 |
+`;
+  const astra=extractOpenAiRow(openaiDualAndGrouped,'gpt-6.3-astra');
+  assert.equal(astra.ok,true);
+  assert.match(astra.excerpt,/\$8\.00.*\$16\.00/);
+  const cyber=extractOpenAiRow(openaiDualAndGrouped,'gpt-6.2-cyber');
+  assert.equal(cyber.ok,true);
+  assert.match(cyber.excerpt,/\$40\.00/);
+  assert.match(cyber.excerpt,/\$80\.00/);
+  const cyberShortOnly=extractOpenAiRow(openaiDualAndGrouped,'gpt-5.6-cyber');
+  assert.equal(cyberShortOnly.ok,true);
+  assert.match(cyberShortOnly.excerpt,/\$12\.50/);
+  assert.equal(extractOpenAiRow(openaiDualAndGrouped,'gpt-fast-only').reason,'NOT_FOUND');
+
+  const anthropicLive=`## Model pricing
+| Model | Base input tokens | 5m cache writes | 1h cache writes | Cache hits and refreshes | Output tokens |
+| :---- | :---- | :---- | :---- | :---- | :---- |
+| Claude Opus 4.1 ([retired, except on Claude Models on Google Cloud (Google managed) and Bedrock](https://example.com/dep)) | $15 / MTok | $18.75 / MTok | $30 / MTok | $1.50 / MTok | $75 / MTok |
+| Claude Haiku 5.5 (for prompts up to 100,000 tokens) | $0.10 / MTok | $0.125 / MTok | $0.20 / MTok | $0.01 / MTok | $0.50 / MTok |
+| Claude Haiku 5.5 (for prompts over 100,000 tokens) | $0.50 / MTok | $0.625 / MTok | $1 / MTok | $0.05 / MTok | $2.50 / MTok |
+`;
+  assert.equal(extractAnthropicRows(anthropicLive,'claude-opus-4-1').ok,true);
+  const haiku=extractAnthropicRows(anthropicLive,'claude-haiku-5-5');
+  assert.equal(haiku.ok,true);
+  assert.match(haiku.excerpt,/\$0\.10/);
+  assert.match(haiku.excerpt,/\$0\.50/);
+});
+
+test('models.dev structured cost.tiers sets exact context thresholds and fails closed on unsupported tiers',async t=>{
+  const payload=JSON.stringify({
+    openai:{models:{
+      'gpt-tier-272k':{cost:{
+        input:8,output:40,cache_read:0.4,cache_write:10,
+        tiers:[{input:16,output:60,cache_read:0.8,cache_write:20,tier:{type:'context',size:272000}}],
+        context_over_200k:{input:16,output:60,cache_read:0.8,cache_write:20}
+      }},
+      'gpt-tier-multi':{cost:{
+        input:2,output:10,cache_read:0.1,
+        tiers:[
+          {input:4,output:15,tier:{type:'context',size:272000}},
+          {input:6,output:20,tier:{type:'context',size:500000}}
+        ]
+      }},
+      'gpt-tier-unknown':{cost:{
+        input:2,output:10,
+        tiers:[{input:4,output:15,tier:{type:'region',size:1}}]
+      }}
+    }}
+  });
+  const srv=http.createServer((req,res)=>{res.writeHead(200,{'content-type':'application/json'});res.end(payload);});
+  await new Promise(r=>srv.listen(0,'127.0.0.1',r));
+  t.after(()=>srv.close());
+  const url='http://127.0.0.1:'+srv.address().port+'/api.json';
+  const call=(model,code=0)=>new Promise((resolve,reject)=>{
+    const child=spawn(process.execPath,[cli,model,'--api-only','--api','models-dev'],{
+      env:{...process.env,PRICE_LOOKUP_MODELS_DEV_URL:url}
+    });
+    let out='',err='';child.stdout.on('data',d=>{out+=d;});child.stderr.on('data',d=>{err+=d;});
+    child.on('error',reject);
+    child.on('close',status=>{assert.equal(status,code,err||out);resolve(JSON.parse(out));});
+  });
+  const ok272=await call('gpt-tier-272k',0);
+  assert.deepEqual(ok272.results[0].api['models-dev'].rule,{rates:[8,0.4,10,40],above:272000,long:[16,0.8,20,60]});
+  const multi=await call('gpt-tier-multi',0);
+  assert.deepEqual(multi.results[0].api['models-dev'].rule,{rates:[2,0.1,null,10],above:272000,long:null});
+  const bad=await call('gpt-tier-unknown',1);
+  assert.equal(bad.results[0].api['models-dev'].reason,'UNSUPPORTED_TIERS');
+});
+
+test('Google body th prices cannot come from headers, row labels, footers or a different tier',()=>{
+  const header='<tr><th>Feature</th><th>Paid Tier</th></tr>';
+  const check=rows=>extractGoogleTable('## G {#gemini-test}\nStandard\n<table>'+rows+'</table>','gemini-test');
+  const data='<tr><th>Input price</th><th>$2</th></tr>';
+  const table='<thead>'+header+'</thead><tbody>'+data+'</tbody>';
+  assert.equal(check(table).ok,true);
+  assert.equal(check(table.replace('$2','Free of charge')).ok,true);
+  assert.equal(check(table.replace('$2','N/A').replace('</tbody>','<tr><td>Output</td><td>$3</td></tr></tbody>')).ok,true);
+  for(const bad of [
+    table.replace('<th>$2','<th scope="row">$2'),table.replace('<th>$2','<th scope="rowgroup">$2'),
+    table.replace('Input price','Tier').replace('$2','Free'),table.replace('$2','Free Tier'),
+    table.replace('Input price','Batch input price'),table.replace('Paid Tier','Paid Tier (Flex)'),
+    table.replace(data,'<tr><th>Feature</th><td>Free Tier</td></tr>'+data),
+    table.replace(data,'<tr><td>Text</td><th>Unpaid Tier</th></tr>'+data),
+    table.replace('$2','N/A')+'<tfoot><tr><td>Notes</td><td>$7</td></tr></tfoot>',
+    '<tbody>'+header+'</tbody><tbody>'+data+'</tbody>',
+    '<thead>'+header.replace('<th>Feature','<th rowspan="2">Feature')+'</thead><tbody><tr><td>$4</td></tr></tbody>',
+    table.replace('</tbody>','</thead>'),table.replace('</tbody>','')
+  ])assert.equal(check(bad).reason,'INCOMPLETE_STANDARD_TABLE',bad);
+});
+
+test('official price excerpts never pick a different speed or a non-text modality',()=>{
+  const table='| Model | Input | Output |\n| --- | --- | --- |\n| MODEL | $2 | $7 |';
+  const modes=['Batch','Flex','Priority','Fast','Ultrafast'];
+  for(const [extract,header,name] of [[extractOpenAiRow,'### Standard pricing data','gpt-probe'],
+    [extractAnthropicRows,'## Model pricing','claude-probe']]){
+    const text=table.replace('MODEL',name),prefix=header+'\n';
+    for(const mode of modes){
+      for(const body of [mode+'\n'+text,'#### '+mode+' pricing\n'+text,text.replace(name,name+' ('+mode+')'),
+        '| Model | Tier | Input | Output |\n| --- | --- | --- | --- |\n| '+name+' | '+mode+' | $2 | $7 |',
+        text.replace('Input',mode+' input').replace('Output',mode+' output')])
+        assert.equal(extract(prefix+body,name).ok,false,mode+' '+body);
+    }
+    const modality='| Model | Modality | Input | Output |\n| --- | --- | --- | --- |\n| '+name+' | Audio | $9 | $6 |';
+    assert.equal(extract(prefix+modality,name).ok,false);
+    const r=extract(prefix+modality+'\n| '+name+' | Text | $2 | $7 |',name);
+    assert.equal(r.ok,true);
+    assert(!r.excerpt.includes('$9'));
+  }
+  const grouped='Standard\n\n### Grouped Pricing Table data\n';
+  const image='| Model | Modality | Input | Output |\n| --- | --- | --- | --- |\n| gpt-image | Image | $8 | $30 |\n| gpt-image | Text | $5 | - |';
+  assert.equal(extractOpenAiRow(grouped+image,'gpt-image').ok,false);
+  const google='## Example {#gemini-probe}\nStandard\n';
+  for(const mode of modes){
+    assert.equal(extractGoogleTable(google+mode+'\n<table><tr><th>Paid Tier</th></tr><tr><td>$2</td></tr></table>','gemini-probe').ok,false);
+  }
+});
+
+test('OpenAI context pairs stay within a single Standard table and category',()=>{
+  const check=md=>extractOpenAiRow(md,'gpt-probe');
+  const header='Standard\n\n### Grouped Pricing Table data\n| Category | Model | Input | Output |\n| --- | --- | --- | --- |\n';
+  const short='| Legal | gpt-probe (short context) | $2 | $7 |';
+  const long='| Legal | gpt-probe (long context) | $4 | $9 |';
+  const plain='| Legal | gpt-probe | $2 | $7 |';
+  const pair=header+short+'\n'+long;
+  assert.equal(check(header+plain).ok,true);
+  assert.equal(check(pair.replace('Legal','<a id="legal"></a>Legal')).ok,true);
+  assert.equal(check(pair.replace('$4 | $9','- | -')).ok,true);
+  for(const md of [header+short,header+long,header+short+'\n'+short,header+long+'\n'+long,
+    pair.replace('Legal','Other'),header+short+'\n\n'+header+long,pair.replace('$4 | $9','$4 | -'),
+    pair.replace('$2 | $7','- | -'),pair.replace('Standard','Standard\nOther'),
+    pair.replace('Standard','Standard\n## Different model'),header+plain.replace('Legal','Batch'),
+    header+plain.replace('probe','probe (Fast)'),header+plain.replace('probe','probe (short context) (Fast)'),
+    ...['Batch','Flex','Priority','Fast','Ultrafast'].map(m=>pair.replace('Standard','Standard\n'+m))
+  ])assert.equal(check(md).ok,false,md);
+  const dual='### Standard pricing data\n| Model | Short context input | Short context output | Long context input | Long context output |\n'+
+    '| --- | --- | --- | --- | --- |\n| gpt-probe | $2 | $7 | $4 | $9 |';
+  assert.equal(check(dual).ok,true);
+  for(const bad of [dual.replace('$9','-'),dual.replace('$4','N/A'),dual.replace('Long context output','Long context input'),
+    dual.replace('Short context input','Short context cached input'),dual.replace('Short context output','Short context audio output')])
+    assert.equal(check(bad).ok,false,bad);
+});
+
+test('Standard excerpts keep their own context rule and exclude modality-specific subsections',()=>{
+  const rows='| Model | Input | Output |\n| --- | --- | --- |\n| MODEL | $2 | $7 |';
+  for(const [extract,header,name] of [[extractOpenAiRow,'### Standard pricing data','gpt-probe'],
+    [extractAnthropicRows,'## Model pricing','claude-probe']]){
+    const table=rows.replace('MODEL',name);
+    const input=header+'\n#### Audio pricing\n##### Rates\n'+table;
+    assert.equal(extract(input,name).ok,false);
+    assert.equal(extract(header+'\n'+table.replace(name,name+' (audio)'),name).ok,false);
+    const text=extract(input+'\n#### Text pricing\n'+table.replace('$2','$3'),name);
+    assert.equal(text.ok,true);
+    assert.match(text.excerpt,/\$3/);
+    assert(!text.excerpt.includes('$2'));
+  }
+  const batch='### Batch pricing data\nLong rates apply above 30k tokens.\n';
+  const standard='Standard\n### Standard pricing data\n'+rows.replace('MODEL','gpt-probe');
+  const result=extractOpenAiRow(batch+standard,'gpt-probe');
+  assert.equal(result.ok,true);
+  assert(!result.excerpt.includes('30k'));
+  const grouped='Standard\n### Grouped Pricing Table data\n| Category | Model | Input | Output |\n'+
+    '| --- | --- | --- | --- |\n| Legal | gpt-other | $4 | $6 |';
+  const md='Long rates apply above 272k tokens.\n'+standard+'\n'+batch+grouped;
+  assert.match(extractOpenAiRow(md,'gpt-probe').excerpt,/272k/);
+  assert(!extractOpenAiRow(md,'gpt-other').excerpt.includes('Long rates'));
+  assert.equal(extractOpenAiRow(grouped.replace('Legal','Audio'),'gpt-other').ok,false);
+});
+
+test('Anthropic context ranges describe exact token intervals within one table',()=>{
+  const header='## Model pricing\n| Model | Input | Output |\n| --- | --- | --- |\n';
+  const row=label=>'| Claude Probe ('+label+') | $2 | $10 |';
+  const pair=(a,b,separator='\n')=>extractAnthropicRows(header+row(a)+separator+row(b),'claude-probe');
+  assert.equal(pair('at most 0.1M tokens','above 100,000 tokens').ok,true);
+  assert.equal(pair('< 100K prompts','at least 100K prompts').ok,true);
+  for(const [a,b] of [['up to 100,000 requests','over 100,000 requests'],['up to 1,00,00 tokens','over 10,000 tokens'],
+    ['up to 100,000 tokens','at least 100,000 tokens'],['up to 100,000 tokens','turnover 100,000 tokens'],
+    ['up to 100.5 tokens','over 100.5 tokens'],['up to 200K tokens','over 100K tokens']])
+    assert.equal(pair(a,b).reason,'AMBIGUOUS',a+' | '+b);
+  assert.equal(pair('up to 100K tokens','over 100K tokens','\n\n'+header.slice(header.indexOf('|'))).reason,'AMBIGUOUS');
+});
+
+test('models.dev rejects malformed thresholds and keeps unknown conditions and separate reasoning rates out of long prices',async()=>{
+  const tier={type:'context',size:272000},hi={tier,input:4,output:15};
+  const cost={input:2,output:10,cache_read:0.1,cache_write:2.5,context_over_200k:{input:7,output:30}};
+  const lookup=async (tiers,extra={})=>{
+    const catalog={openai:{models:{'gpt-probe':{cost:{...cost,tiers,...extra}}}}};
+    const data=parseJsonPreserveDecimals(JSON.stringify(catalog).replace('"RAW_DECIMAL"','272000.000000000001'));
+    return lookupPublicApi('gpt-probe','models-dev',{modelsDev:'catalog'},new Map([['catalog',data]]));
+  };
+  for(const bad of [null,{},[null],[{...hi,tier:null}],[{...hi,tier:{type:'region',size:1}}],
+    ...[0,-1,1.5,Number.MAX_SAFE_INTEGER+1,'272000','RAW_DECIMAL',null].map(size=>[{...hi,tier:{...tier,size}}])]){
+    assert.equal((await lookup(bad)).reason,'UNSUPPORTED_TIERS',JSON.stringify(bad));
+  }
+  assert.equal((await lookup([hi],{reasoning:20})).reason,'UNSUPPORTED_TIERS');
+  for(const ext of [{region:'us'},{reasoning:50},{tier:{...tier,region:'us'}},{cache_write:-1},{output:null}])
+    assert.deepEqual((await lookup([{...hi,...ext}])).rule,{rates:[2,0.1,2.5,10],above:272000,long:null});
+  assert.deepEqual((await lookup([hi])).rule.long,[4,null,null,15]);
+  assert.deepEqual((await lookup([{...hi,cache_read:0,cache_write:null}])).rule.long,[4,0,null,15]);
+  assert.deepEqual((await lookup([hi,{...hi,tier:{...tier,size:100000}}])).rule,{rates:[2,0.1,2.5,10],above:100000,long:null});
+  for(const tiers of [[],undefined])assert.equal((await lookup(tiers)).rule.above,200000);
 });
