@@ -1207,7 +1207,7 @@ async function audit(opt) {
   if(Object.values(fetchedApiInfo).some(v=>v.baseOnly))
     notes.unshift('baseOnlyEstimate:unresolved API overrides may change the price. See pricing.fetched');
   if(accessMode!=='api'&&opt.accessMode!=='api'&&selected.some(s=>s.kind==='codex'&&s.totals.long>0&&s.totals.api>s.totals.base))
-    notes.unshift('codexLoginNoLongMultiplier:For Codex signed in with ChatGPT, use baseUsd/baseEquivalent for comparison. The apiUsd long-context surcharge applies only to API billing.');
+    notes.unshift('codexLoginNoLongMultiplier:For Codex signed in with ChatGPT, use baseUsd/baseEquivalent for comparison and omit apiUsd unless comparing API billing. The apiUsd long-context surcharge applies only to API billing.');
   if(prices.pricingMeta.provisional)notes.push('provisionalApiPricing:verify against official vendor pricing.md before formal billing or gate binding');
 
   return {

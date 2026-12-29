@@ -2445,9 +2445,9 @@ test('Codex long-context sessions surface login-state flat-rate note unless acce
   const def=run(baseArgs,0);
   assert.equal(def.ok,true);
   assert(def.totals.apiUsd>def.totals.baseUsd);
-  assert(def.notes.some(n=>n.startsWith('codexLoginNoLongMultiplier:')));
+  assert(def.notes.some(n=>n.startsWith('codexLoginNoLongMultiplier:')&&n.includes('omit apiUsd unless comparing API billing')));
   const sub=run([...baseArgs,'--access-mode','subscription'],0);
-  assert(sub.notes.some(n=>n.startsWith('codexLoginNoLongMultiplier:')));
+  assert(sub.notes.some(n=>n.startsWith('codexLoginNoLongMultiplier:')&&n.includes('omit apiUsd unless comparing API billing')));
   const api=run([...baseArgs,'--access-mode','api'],0);
   assert(!api.notes.some(n=>n.startsWith('codexLoginNoLongMultiplier:')));
   const mixed=run([...baseArgs,'--access-mode','mixed']);

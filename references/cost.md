@@ -62,7 +62,7 @@ node scripts/audit-cost.mjs --source "ag:$parent,ag:$peer,codex:$thread" --from 
 - 仅在实际使用时输出可选字段：`scope.stageId / scope.jobId`（绑定检查卡时）、`scope.recordSources`（含通用记录时）、`scope.options`（如开启 `--db-only` 时）、`scope.turns`、`scope.groups[]`（仅含 `name / role / sources` 及实际指定的 `from / to / turns`，不输出未使用的客户端空数组）、`ledger`、`byTurn`、`adjustment`、`diagnostics`（仅在显式开启 `--check-cockpit` 时输出 `diagnostics.cockpit`，显式开启 `--panel-comparison` 且含原生 `ag / codex` 来源时输出 `diagnostics.panelComparison`，未启用则省略整个 `diagnostics`）。
 - 先读 `totals`，再看 `byModel`。长结果或指定 `--output` 时，stdout 摘要保留 `ledger.byGroup`（最多 20 组）、前 12 个模型与前 5 个会话，`details` 指向全量文件或重跑方法。完整文件中通过 `sessions[].source`（`<kind>:<id>`）核身份、`sessions[].meta` 核分段与候选，`byTurn` 查指定轮次。`compactions` 是总账子集。
 
-需要冷启动诊断时，按实际窗口和任务选 `--cold-threshold N`（非负安全整数，例如 `150000`）。单笔未缓存输入严格大于 N 计入 `largeUncached`，其中缓存读为零的另计 `cold`，在 `coldStarts` 列 `source`、时间、步骤或文件行号及双价。报告和摘要回显 `coldThreshold`。省略参数时阈值和两项计数为 `null`，明细为空数组，表示未做诊断。阈值不影响金额、长上下文计价、范围摘要或派发。
+需要冷启动诊断时，按实际窗口和任务选 `--cold-threshold N`（非负安全整数，例如 `150000`）。单笔未缓存输入严格大于 N 计入 `largeUncached`，其中缓存读为零的另计 `cold`，在 `coldStarts` 列 `source`、时间、步骤或文件行号及 `baseUsd / apiUsd`。报告和摘要回显 `coldThreshold`。省略参数时阈值和两项计数为 `null`，明细为空数组，表示未做诊断。阈值不影响金额、长上下文计价、范围摘要或派发。
 
 退出 0 只证明选定范围计算完成。1 表示存在缺项或冲突，查看 `warnings`、`unpriced`、`unknownSplit`、来源与时间边界。2 表示参数、清单、价表或文件操作错误。缺价时总额为空，`pricedBaseUsd / pricedApiUsd` 仅为已定价小计。门禁只接受 `schemaVersion: "2"`、完整成功、带有效时间戳、非临时价（`provisional !== true`）且已绑定的标价报告。
 
@@ -76,12 +76,17 @@ node scripts/audit-cost.mjs --source "ag:$parent,ag:$peer,codex:$thread" --from 
    - 只问总结果或金额（例如“花了多少钱”“这步用了多少”）：直接给出核心金额与简短性质修饰（如“标价等效 / 等效”或“实扣”），省略数据来源路径、价表版本号、长串中间拆项等无关细节；
    - 要求快速计算或粗估（例如“快速算一下”“大概多少钱”）：可适当省略非关键核查步骤（如无需先跑全套候选发现、面板对照或完整复核链），直接用 `--records`、`--extra-prices`、`--rate` 或显式 `--fetch-missing` 速出结果；若使用了临时 API 参考价或显著假设，仅用一句简短点明；
    - 要求过程、对账或深入复盘（例如“详细计算过程”“逐项核对”“为什么这么贵”）：完整列出数据来源、价表版本、请求数与 Token 构成、分组/模型明细、冷启动/返工归属及换算依据。
-2. **首次与后续去重**：
+2. **按接入方式单列选价**（脚本算两列，汇报默认只选适用的一列）：
+   - 脚本底层同时计算并保留 `baseUsd`（短上下文平价）与 `apiUsd`（API 阶梯标价）两列原始字段，供核对与门禁使用；对外汇报默认只展示适用的一列，避免平价与阶梯各算一遍：
+     - **已知订阅登录态 Codex**（经 ChatGPT 登录全模型免长上下文倍率），或所选模型本身无长上下文阶梯差额（`apiUsd === baseUsd`）：开销复盘、预算预估与日常汇报只报平价 `baseUsd`（需要等效 Token 时配 `baseEquivalent`），默认省略 `apiUsd` 与阶梯对照，勿将 `apiUsd` 或 `apiUsd − baseUsd` 报成登录态加价；
+     - **已知 API Key 按量付费**且触发长上下文阶梯：只报阶梯 `apiUsd`（仅在分析为何偏贵或阶梯加价占比时，再补充与 `baseUsd` 的差额）；
+     - **仅在以下情况并列两列**：接入方式未知或同一统计范围混用 API 与订阅且确实存在 `apiUsd > baseUsd` 差额，或用户明确要求“对比 API 阶梯 / 模拟自带 API Key / 详细计算过程”。
+3. **首次与后续去重**：
    - 同一对话或项目首次报账且当前问题需要交代口径时，说清当前接入/登录方式（仅指 **API 按量** 与 **订阅登录**）以及标价等效与实扣的区别；
    - 后续在同一接入方式下再次报账时，不再每次重复整段免责套话（例如反复粘贴“均为 Standard API 参考标价等效，非订阅实扣”），只需在数字、表头或括号中用“等效”“标价等效”或“实扣”等简短修饰标明性质。
-3. **跟踪接入/登录方式变化**：
+4. **跟踪接入/登录方式变化**：
    - 仅关注 **API 接入** 与 **订阅登录** 之间是否发生切换或混用，不因订阅内的账号切换或套餐档位变化反复展开解释；
-   - **订阅登录态 Codex 使用平价口径**　经 ChatGPT 登录的 Codex 全模型免长上下文倍率，开销复盘与预算预估均以 `baseUsd` / `baseEquivalent` 为平价基准，勿将 `apiUsd` 或 `apiUsd − baseUsd` 报成登录态加价。非 API 模式下，若同一 `codex` 来源有长上下文请求且 API 阶梯总价高于平价，`notes` 首项会提示 `codexLoginNoLongMultiplier`。提示不推断登录方式，也不参与 `scopeDigest`，整份报告的 `reportDigest` 仍覆盖提示。
+   - 非 API 模式下，若同一 `codex` 来源有长上下文请求且 API 阶梯总价高于平价，`notes` 首项会提示 `codexLoginNoLongMultiplier`（提醒使用 `baseUsd / baseEquivalent` 并在非对比 API 计费时省略 `apiUsd`）。提示不推断登录方式，也不参与 `scopeDigest`，整份报告的 `reportDigest` 仍覆盖提示；
    - 一旦发生 API 与订阅之间的切换，或同一统计范围内同时包含 API 实付与订阅登录，须显式说明该变化并分列口径，不得把等效标价与 API 实付混成单一实扣。可在命令行或清单显式传入 `--access-mode api | subscription | mixed`（或记录级 `accessMode`）让报告的 `billing.accessMode` 如实反映，未提供时保持 `unknown`，绝不凭套餐名反猜。
 
 ## 审查独立核算
@@ -110,8 +115,8 @@ node scripts/audit-cost.mjs --source "ag:$parent,ag:$peer,codex:$thread" --from 
 ```
 
 - 先另跑发现命令并核对台账，显式列入适用的子代理、对等方、侧问、未登记线程或外部记录文件。分组清单中的 `ag / codex` 来源须使用完整 UUID，分组独占选择范围，不与外层过滤、发现、自动扩展或无日志库历史合并。分组名唯一。`review / coordination` 用明确起止，支持 Turn 的来源也可只列 `turns`。同一请求匹配多组会拒绝出总数。空组或指定 Turn 缺失返回部分结果，查明缺口再结算。
-- `ledger.byGroup` 看每项普通请求、压缩、输入构成、合并输出、峰值输入和双价，`byRole.review` 是审查本身，`reviewWithCoordination` 是审查加专属协调。`totals` 已包含所选各项。按实际请求加总后再舍入，禁止把小计、对照列或整线程再次加回。按 Turn 筛选时完整报告的 `byTurn` 列真实分段与限额信号。`sessions[].meta` 中镜像、快照和文件计数用来核源，可能包含筛选窗口外的记录。
-- 计量来源由 `usageSource`（`nativeRecords / suppliedRecords / mixedRecords`）标识。按模型逐笔算标准等效和 API 阶梯等效。登账号、套餐周期、窗口重置、并行任务和速度档另核。`rateSignals` 只报原始快照数、套餐标签、限额事件和重置时间戳跨度，秒级抖动不证明切号。桥接标记说明等待或恢复。快照既非逐笔扣额也非请求计数，首个快照可能已经晚于首次请求。脚本不推定现金、Credits 或百分比，`billing.paymentUsd / billing.creditsCharged / billing.quotaPercent` 均留空。
+- `ledger.byGroup` 看每项普通请求、压缩、输入构成、合并输出、峰值输入以及 `baseUsd / apiUsd` 两列原始标价（对外汇报仍按[汇报口径](cost.md#汇报口径)单列选用），`byRole.review` 是审查本身，`reviewWithCoordination` 是审查加专属协调。`totals` 已包含所选各项。按实际请求加总后再舍入，禁止把小计、对照列或整线程再次加回。按 Turn 筛选时完整报告的 `byTurn` 列真实分段与限额信号。`sessions[].meta` 中镜像、快照和文件计数用来核源，可能包含筛选窗口外的记录。
+- 计量来源由 `usageSource`（`nativeRecords / suppliedRecords / mixedRecords`）标识。脚本按模型逐笔计算 `baseUsd` 与 `apiUsd` 两列标价字段，对外汇报按接入方式择一呈现。登账号、套餐周期、窗口重置、并行任务和速度档另核。`rateSignals` 只报原始快照数、套餐标签、限额事件和重置时间戳跨度，秒级抖动不证明切号。桥接标记说明等待或恢复。快照既非逐笔扣额也非请求计数，首个快照可能已经晚于首次请求。脚本不推定现金、Credits 或百分比，`billing.paymentUsd / billing.creditsCharged / billing.quotaPercent` 均留空。
 
 ## Cockpit 同步滞后
 
@@ -154,7 +159,7 @@ Codex 优先 `token_usage_record.payload.usage` 与该笔 `model`，旧记录回
 - **Codex 与 OpenAI API** 的 `input_tokens` / `prompt_tokens` 是总输入 I，含缓存读（`cached_input_tokens` / `*_details.cached_tokens`），按当前记录结构将非重叠 `cache_write_input_tokens` 也从普通输入中分出，`U = I − R − W`。`output_tokens` / `completion_tokens` 已含推理输出。用 `total_tokens = I + O` 核对。
 - **Google Gemini API** 的 `generateContent`（`promptTokenCount`）与 Interactions API（`total_input_tokens`）输入均含缓存读（`cachedContentTokenCount` / `total_cached_tokens`），另含可选工具输入（`toolUsePromptTokenCount` / `total_tool_use_tokens`），故 `U = prompt + toolUse − R − W`；输出与思考分开给出（`candidatesTokenCount / total_output_tokens` 与 `thoughtsTokenCount / total_thought_tokens`），合并输出 `O = candidates + thoughts`，并以 `totalTokenCount / total_tokens` 校核。
 - `raw = U + R + W + O`，`V = O − T`。缓存读命中率用 `R / (U + R + W)`。已知缓存仍有读取成本，观察长会话要同时看每轮负担、调用次数、冷启动和延迟。
-- `scripts/prices.json`（及可选 `--extra-prices` / `--rate`）按模型、别名与 `since` 的 UTC 生效点取价，四列顺序为 U/R/W/O，单位 USD/百万，支持至多 24 位无损十进制单价（超精度或数值下溢直接拒绝）。`baseUsd = Σ(U·pU + R·pR + W·pW + O·pO) / 10⁶`。`apiUsd` 按每笔 I 与该模型 `above` 比较，严格大于才整笔换成 `long` 四价，含缓存。无阶梯沿用标准价。报告保留 10 位展示金额 `baseUsd / apiUsd` 与无损精确十进制字符串 `baseUsdExact / apiUsdExact`（门禁按精确值比较）。`longMultiplier = apiUsd / baseUsd`，混合会话不能整段乘倍数。
+- `scripts/prices.json`（及可选 `--extra-prices` / `--rate`）按模型、别名与 `since` 的 UTC 生效点取价，四列顺序为 U/R/W/O，单位 USD/百万，支持至多 24 位无损十进制单价（超精度或数值下溢直接拒绝）。`baseUsd = Σ(U·pU + R·pR + W·pW + O·pO) / 10⁶`。`apiUsd` 按每笔 I 与该模型 `above` 比较，严格大于才整笔换成 `long` 四价，含缓存。无阶梯沿用标准价。报告 JSON 同时保留 10 位展示金额 `baseUsd / apiUsd` 与无损精确十进制字符串 `baseUsdExact / apiUsdExact`（门禁按精确值比较；对外汇报仍按[汇报口径](cost.md#汇报口径)默认单列展示）。`longMultiplier = apiUsd / baseUsd`，混合会话不能整段乘倍数。
 - 价表按 Standard 文本 Token 参考价，不含工具、税、地区、批处理、加速、额外服务等。写入按短期参考价模拟（OpenAI 30 分钟、Claude 5 分钟、Gemini 4 按生效日），实际 TTL 不同用 `--prices` 或 `--extra-prices` 载入对应价表。版本和历史日期须匹配，未知模型仅列已定价小计，整账美元及等效量置空。枚举映射需由同版带名请求复核，工具档位名不能当作计价型号。
 - 等效 Token 用混合单价 B 表示同额购买力。比较不同任务时可用相同的 `--reference B` 固定口径。省略时，报告按 Hydrogen 参考单价（U/R/W/O 为 1.5/0.075/0/7.5）折算可识别的 Gemini 样本，排除旧面板需回退的枚举。样本至少 500,000 Raw 且有正参考价值时按观测占比加权，否则用参考配比（9% 普通输入、90% 读、1% 输出）得 B=0.2775。实际值与来源见 `reference.usdPerMillion / basis`。该折算仅供比较，独立于标价、预算、实付和范围摘要。
 - `baseEquivalent` 和 `apiEquivalent` 各为对应美元 ×10⁶/B，四舍五入到 Token。`effectiveMultiplier = apiUsd × 10⁶ / (B × raw)`，分母为零时留空。等效量不代表模型计算量、套餐比例或账单。
@@ -162,7 +167,7 @@ Codex 优先 `token_usage_record.payload.usage` 与该笔 `model`，旧记录回
 
 ## 指定倍率
 
-默认只算标准标价和 API 阶梯。价表中的 `referencePromotions` 只作历史查证，不自动启用。只有用户明确给了模型折扣、速度倍率或同等假设才并列试算，示例数字不代表厂商政策。
+脚本默认只按标准平价与 API 阶梯标价字段计算（汇报按接入方式单列选用）。价表中的 `referencePromotions` 只作历史查证，不自动启用。只有用户明确给了模型折扣、速度倍率或同等假设才并列试算，示例数字不代表厂商政策。
 
 ```powershell
 node scripts/audit-cost.mjs --manifest scope.json --model-factor gpt-6.3-astra=1/3 --tier-factor fast=1.5
@@ -233,7 +238,7 @@ OpenRouter 覆写含无法计算的条件时，若有明确门槛，超过最低
 
 | 路径 | 如何计量与报告 |
 | --- | --- |
-| 订阅登录（如 ChatGPT 登录 Codex、客户端订阅额度等） | `baseUsd` / `apiUsd` 均为参考标价等效，而非订阅实扣。其中 [Enterprise 费率卡](https://help.openai.com/en/articles/20001415-chatgpt-rate-card-for-enterprise-usd-pricing) 明示经 ChatGPT 登录的 Codex 全模型免长上下文倍率（含超过 272k 请求）且不收缓存写费，`baseUsd` 用于平价比较；[订阅说明](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex) 明列套餐内额度与额外 Credits / API 分开计费。各套餐实际扣额须依对应账单或扣额凭证，不能由标价或本地面板反推 |
+| 订阅登录（如 ChatGPT 登录 Codex、客户端订阅额度等） | `baseUsd` / `apiUsd` 均为参考标价等效，而非订阅实扣。其中 [Enterprise 费率卡](https://help.openai.com/en/articles/20001415-chatgpt-rate-card-for-enterprise-usd-pricing) 明示经 ChatGPT 登录的 Codex 全模型免长上下文倍率（含超过 272k 请求）且不收缓存写费，汇报与比较只用 `baseUsd`（默认省略 `apiUsd`）；[订阅说明](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex) 明列套餐内额度与额外 Credits / API 分开计费。各套餐实际扣额须依对应账单或扣额凭证，不能由标价或本地面板反推 |
 | API 接入（自带 API Key 或按量购买 API） | 按对应厂商官方文档的 Standard / Long 阶梯逐请求计算（`apiUsd` 为阶梯标价，仍不含批处理、地区、税费或额外工具费）。按价表中各型号实际 `above / long` 取值核对，如 OpenAI [API 价格](https://developers.openai.com/api/docs/pricing) 与各型号文档页、Anthropic / Gemini 官方 `pricing.md` |
 
 仅调大窗口上限不会改变相同请求的计算。实际携带更多历史、缓存失效和更多轮次会增加消耗。窗口、压缩阈值、上下文占用、内部预算估计和单次计费输入是不同量。假设单笔 300,000 输入含 280,000 缓存读，另有 1,000 输出，无缓存写。按 8/0.40/40 平价为 `$0.312`，跨档 API 为 `$0.604`。
